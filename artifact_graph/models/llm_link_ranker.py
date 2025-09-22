@@ -22,79 +22,77 @@ class LLMLinkRanker:
 
     def rank(
         self,
-        ranking_data: Dict[int, Tuple[List[int], List[int]]],
+        dataset_id: int,
+        positive_models: List[int],
+        negative_candidates: List[int],
         G: nx.Graph,
         node_metadata: dict,
     ):
         """
-        Rank models for each dataset.
+        Rank models for a single dataset.
         
         Args:
-            ranking_data: Dict mapping dataset_id to (positive_models, negative_candidates) lists.
+            dataset_id: The dataset ID to rank models for.
+            positive_models: List of positive model IDs.
+            negative_candidates: List of negative candidate model IDs.
             G: NetworkX graph with integer node IDs.
             node_metadata: Dictionary with node metadata.
             
         Returns:
-            List of ranking results for each dataset.
+            Ranking result for this dataset.
         """
-        results = []
-        
-        for dataset_id, (positive_models, negative_candidates) in tqdm(
-            ranking_data.items(), desc="Ranking models for datasets"
-        ):
-            try:
-                dataset_name = node_metadata.get(dataset_id, {}).get("name")
-                dataset_info = node_metadata.get(dataset_id, {}).get("info")
+        try:
+            dataset_name = node_metadata.get(dataset_id, {}).get("name")
+            dataset_info = node_metadata.get(dataset_id, {}).get("info")
 
-                # Combine positive and negative models
-                all_models_to_rank = positive_models + negative_candidates
-                
-                # Get model names and info
-                model_info = {}
-                for model_id in all_models_to_rank:
-                    model_name = node_metadata.get(model_id, {}).get("name")
-                    info = node_metadata.get(model_id, {}).get("info")
-                    model_info[model_id] = (model_name, info)
+            # Combine positive and negative models
+            all_models_to_rank = positive_models + negative_candidates
+            
+            # Get model names and info
+            model_info = {}
+            for model_id in all_models_to_rank:
+                model_name = node_metadata.get(model_id, {}).get("name")
+                info = node_metadata.get(model_id, {}).get("info")
+                model_info[model_id] = (model_name, info)
 
-                # Shuffle to avoid bias
-                random.shuffle(all_models_to_rank)
+            # Shuffle to avoid bias
+            import random
+            random.shuffle(all_models_to_rank)
 
-                prompt = self._build_ranking_prompt(
-                    dataset_name=dataset_name,
-                    dataset_info=dataset_info,
-                    models_to_rank=all_models_to_rank,
-                    model_info=model_info,
+            prompt = self._build_ranking_prompt(
+                dataset_name=dataset_name,
+                dataset_info=dataset_info,
+                models_to_rank=all_models_to_rank,
+                model_info=model_info,
+            )
+
+            messages = [{"role": "user", "content": prompt}]
+            response = call_llm(messages, model=self.model_name, agent_name="link_ranker")
+
+            if not response["success"]:
+                print(
+                    f"Warning: LLM ranking call failed for dataset {dataset_name}. Error: {response.get('error')}"
                 )
+                ranking_result = None
+            else:
+                answer = response["content"].strip()
+                ranking_result = self._parse_ranking_answer(answer, dataset_name, all_models_to_rank, model_info)
 
-                messages = [{"role": "user", "content": prompt}]
-                response = call_llm(messages, model=self.model_name, agent_name="link_ranker")
+            # Add metadata
+            if ranking_result:
+                ranking_result.update({
+                    "dataset_id": dataset_id,
+                    "dataset_name": dataset_name,
+                    "positive_models": positive_models,
+                    "negative_candidates": negative_candidates,
+                    "total_models_ranked": len(all_models_to_rank),
+                })
 
-                if not response["success"]:
-                    print(
-                        f"Warning: LLM ranking call failed for dataset {dataset_name}. Error: {response.get('error')}"
-                    )
-                    ranking_result = None
-                else:
-                    answer = response["content"].strip()
-                    ranking_result = self._parse_ranking_answer(answer, dataset_name, all_models_to_rank, model_info)
+            return ranking_result
 
-                # Add metadata
-                if ranking_result:
-                    ranking_result.update({
-                        "dataset_id": dataset_id,
-                        "dataset_name": dataset_name,
-                        "positive_models": positive_models,
-                        "negative_candidates": negative_candidates,
-                        "total_models_ranked": len(all_models_to_rank),
-                    })
-
-                results.append(ranking_result)
-
-            except Exception as e:
-                print(f"Error ranking for dataset {dataset_id}: {e}")
-                results.append(None)
-
-        return results
+        except Exception as e:
+            print(f"Error ranking for dataset {dataset_id}: {e}")
+            return None
 
     def _build_ranking_prompt(
         self,
@@ -124,7 +122,7 @@ class LLMLinkRanker:
   "reasoning": "Brief explanation of your ranking criteria and decisions"
 }
 
-The 'ranked_models' list should contain all model names in order from most to least likely to be evaluated on the dataset."""
+        The 'ranked_models' list should contain all model names in order from most to least likely to be evaluated on the dataset."""
 
         return prompt
 

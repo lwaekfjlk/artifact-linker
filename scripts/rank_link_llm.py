@@ -1,244 +1,152 @@
 #!/usr/bin/env python3
-from __future__ import annotations
+"""
+Script for LLM-based link ranking.
+"""
 
 import argparse
 import json
-import random
 from pathlib import Path
-from typing import Dict, List
+from tqdm import tqdm
 
-import numpy as np
-
-from artifact_graph.models.llm_link_predictor import LLMBinaryRanker
-from artifact_graph.utils.graph_builder import load_artifact_graph_from_json
-
-
-def _load_summaries(path: Path) -> Dict[str, str]:
-    if not path.exists():
-        return {}
-    with path.open("r") as f:
-        data = json.load(f)
-        return data if isinstance(data, dict) else {}
-
-
-def _extract_datasets_with_neighbors(G, min_neighbors: int = 2) -> List[str]:
-    """Extract datasets that have at least min_neighbors connected models."""
-    datasets = []
-    for node in G.nodes():
-        if G.nodes[node].get("type") == "dataset":
-            neighbor_models = [
-                neighbor
-                for neighbor in G.neighbors(node)
-                if G.nodes[neighbor].get("type") == "model"
-            ]
-            if len(neighbor_models) >= min_neighbors:
-                datasets.append(node)
-    return datasets
-
-
-def calculate_ranking_metrics(
-    ranked_models: List[str], neighbor_models: List[str]
-) -> Dict[str, float]:
-    """Calculate ranking metrics: NDCG@k, MAP, MRR."""
-    if not ranked_models or not neighbor_models:
-        return {"ndcg@5": 0.0, "ndcg@10": 0.0, "map": 0.0, "mrr": 0.0}
-
-    # Create relevance scores (1 for neighbors, 0 for others)
-    relevance_scores = [1 if model in neighbor_models else 0 for model in ranked_models]
-
-    def dcg_at_k(scores: List[int], k: int) -> float:
-        """Calculate Discounted Cumulative Gain at k."""
-        scores_k = scores[:k]
-        return sum(score / np.log2(i + 2) for i, score in enumerate(scores_k))
-
-    def ndcg_at_k(scores: List[int], k: int) -> float:
-        """Calculate Normalized DCG at k."""
-        dcg = dcg_at_k(scores, k)
-        ideal_scores = sorted(scores, reverse=True)
-        idcg = dcg_at_k(ideal_scores, k)
-        return dcg / idcg if idcg > 0 else 0.0
-
-    def average_precision(scores: List[int]) -> float:
-        """Calculate Average Precision."""
-        if not any(scores):
-            return 0.0
-
-        precision_at_k = []
-        relevant_count = 0
-        for i, score in enumerate(scores):
-            if score == 1:
-                relevant_count += 1
-                precision_at_k.append(relevant_count / (i + 1))
-
-        return sum(precision_at_k) / len(neighbor_models) if neighbor_models else 0.0
-
-    def mean_reciprocal_rank(scores: List[int]) -> float:
-        """Calculate Mean Reciprocal Rank."""
-        for i, score in enumerate(scores):
-            if score == 1:
-                return 1.0 / (i + 1)
-        return 0.0
-
-    return {
-        "ndcg@5": ndcg_at_k(relevance_scores, 5),
-        "ndcg@10": ndcg_at_k(relevance_scores, 10),
-        "map": average_precision(relevance_scores),
-        "mrr": mean_reciprocal_rank(relevance_scores),
-    }
+from artifact_graph.models.llm_link_ranker import LLMLinkRanker
+from artifact_graph.utils.graph_builder import load_nx_graph
+from artifact_graph.utils.graph_utils import prepare_link_ranker_dataset
+from artifact_graph.utils.evaluation_utils import (
+    calculate_recall_at_k,
+    calculate_precision_at_k,
+    calculate_ndcg,
+    calculate_map,
+    calculate_mrr,
+)
 
 
 def run(
-    graph_file: Path,
-    summaries_file: Path,
+    graph_data_dir: Path,
     model_name: str,
-    seed: int,
-    max_datasets: int,
-    num_negative_samples: int,
-    max_models_to_rank: int,
+    hops: int,
+    use_info: bool,
+    seed: int = 42,
+    candidates_per_dataset: int = 10,
+    max_pairs: int = 0,
 ):
-    rng = random.Random(seed)
-
-    # Create output filename
     safe_model_name = model_name.replace("/", "_")
-    output_file = Path(f"output/llm_ranking_results_{safe_model_name}.json")
+    output_file = Path(
+        f"output/llm_link_rankings_{hops}hop_{safe_model_name}.json"
+    )
 
-    # Load data
-    G = load_artifact_graph_from_json(json_file=str(graph_file), min_downloads=1)
-    summaries = _load_summaries(summaries_file)
+    G, node_metadata, _ = load_nx_graph(graph_data_dir=str(graph_data_dir))
+    ranking_data = prepare_link_ranker_dataset(G, seed=seed, candidates_per_dataset=candidates_per_dataset)
 
-    # Find datasets with sufficient neighbors for ranking
-    candidate_datasets = _extract_datasets_with_neighbors(G, min_neighbors=2)
+    if not ranking_data:
+        print("No ranking data available")
+        return
 
-    if max_datasets > 0:
-        candidate_datasets = rng.sample(
-            candidate_datasets, min(max_datasets, len(candidate_datasets))
+    # Limit the number of datasets if max_pairs is specified
+    if max_pairs > 0:
+        ranking_items = list(ranking_data.items())[:max_pairs]
+        ranking_data = dict(ranking_items)
+
+    print(f"Total datasets to rank: {len(ranking_data)} (hops={hops}, use_info={use_info})")
+
+    ranker = LLMLinkRanker(model_name=model_name, hop_number=hops, use_info=use_info)
+
+    out_rows = []
+
+    for dataset_id, (positive_models, negative_candidates) in tqdm(
+        ranking_data.items(), 
+        total=len(ranking_data), 
+        desc="Ranking datasets"
+    ):
+        result = ranker.rank(
+            dataset_id=dataset_id,
+            positive_models=positive_models,
+            negative_candidates=negative_candidates,
+            G=G,
+            node_metadata=node_metadata,
         )
+        
+        out_rows.append(result)
 
-    print(f"Selected {len(candidate_datasets)} datasets for ranking evaluation")
-
-    # Initialize ranker
-    ranker = LLMBinaryRanker(model_name=model_name)
-
-    # Collect results
-    results = []
-    all_metrics = []
-
-    for i, dataset_name in enumerate(candidate_datasets):
-        print(f"\nProcessing dataset {i+1}/{len(candidate_datasets)}: {dataset_name}")
-
-        try:
-            # Get ranking from LLM
-            ranking_result = ranker.rank_models_for_dataset(
-                dataset_name=dataset_name,
-                G=G,
-                summaries=summaries,
-                num_negative_samples=num_negative_samples,
-                max_models_to_rank=max_models_to_rank,
-            )
-
-            if ranking_result:
-                # Calculate ranking metrics
-                ranked_models = ranking_result["ranked_models"]
-                neighbor_models = ranking_result["neighbor_models"]
-
-                metrics = calculate_ranking_metrics(ranked_models, neighbor_models)
-                all_metrics.append(metrics)
-
-                result_item = {
-                    "dataset_name": dataset_name,
-                    "ranked_models": ranked_models,
-                    "neighbor_models": neighbor_models,
-                    "negative_models": ranking_result["negative_models"],
-                    "reasoning": ranking_result["reasoning"],
-                    "metrics": metrics,
-                    "status": "Success",
-                }
-
-                print(
-                    f"  - Neighbors: {len(neighbor_models)}, Negatives: {len(ranking_result['negative_models'])}"
-                )
-                print(f"  - NDCG@5: {metrics['ndcg@5']:.3f}, MAP: {metrics['map']:.3f}")
-
-            else:
-                result_item = {
-                    "dataset_name": dataset_name,
-                    "status": "Failed",
-                    "error": "LLM ranking failed",
-                }
-                print("  - Ranking failed")
-
-            results.append(result_item)
-
-        except Exception as e:
-            print(f"  - Error processing dataset: {e}")
-            results.append({"dataset_name": dataset_name, "status": "Failed", "error": str(e)})
-
-    # Calculate overall metrics
-    if all_metrics:
-        avg_metrics = {
-            metric: np.mean([m[metric] for m in all_metrics]) for metric in all_metrics[0].keys()
-        }
-
-        print("\n--- Overall Ranking Metrics ---")
-        for metric, value in avg_metrics.items():
-            print(f"  - {metric.upper()}: {value:.4f}")
-        print("--------------------------------")
-
-        # Add summary to results
-        summary = {
-            "total_datasets": len(candidate_datasets),
-            "successful_rankings": len(all_metrics),
-            "failed_rankings": len(candidate_datasets) - len(all_metrics),
-            "average_metrics": avg_metrics,
-            "model_name": model_name,
-            "num_negative_samples": num_negative_samples,
-            "max_models_to_rank": max_models_to_rank,
-        }
+    # Calculate evaluation metrics
+    print("\n--- Link Ranking Metrics ---")
+    
+    valid_results = [r for r in out_rows if r and r.get("ranked_model_ids")]
+    if valid_results:
+        # Calculate metrics for different K values
+        k_values = [1, 3, 5, 10]
+        
+        all_metrics = {f"recall@{k}": [] for k in k_values}
+        all_metrics.update({f"precision@{k}": [] for k in k_values})
+        all_metrics.update({f"ndcg@{k}": [] for k in k_values})
+        all_metrics["map"] = []
+        all_metrics["mrr"] = []
+        
+        for result in valid_results:
+            # Use the actual field names from the result
+            if "ranked_model_ids" in result:
+                predicted_model_ids = result["ranked_model_ids"]
+                positive_models = set(result["positive_models"])
+                
+                # Calculate metrics for different K values
+                for k in k_values:
+                    recall_k = calculate_recall_at_k(predicted_model_ids, positive_models, k)
+                    precision_k = calculate_precision_at_k(predicted_model_ids, positive_models, k)
+                    ndcg_k = calculate_ndcg(predicted_model_ids, positive_models, k)
+                    
+                    all_metrics[f"recall@{k}"].append(recall_k)
+                    all_metrics[f"precision@{k}"].append(precision_k)
+                    all_metrics[f"ndcg@{k}"].append(ndcg_k)
+                
+                # Calculate MAP and MRR
+                map_score = calculate_map(predicted_model_ids, positive_models)
+                mrr_score = calculate_mrr(predicted_model_ids, positive_models)
+                
+                all_metrics["map"].append(map_score)
+                all_metrics["mrr"].append(mrr_score)
+        
+        # Print average metrics
+        for metric_name, values in all_metrics.items():
+            if values:
+                avg_value = sum(values) / len(values)
+                print(f"  - {metric_name.upper()}: {avg_value:.4f}")
+        
+        print(f"  - Valid rankings: {len(valid_results)}/{len(out_rows)}")
     else:
-        print("No successful rankings produced.")
-        summary = {
-            "total_datasets": len(candidate_datasets),
-            "successful_rankings": 0,
-            "failed_rankings": len(candidate_datasets),
-            "model_name": model_name,
-        }
-
-    # Save results
-    output_data = {"summary": summary, "results": results}
+        print("No valid rankings produced.")
+    
+    print("------------------------------")
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
     with output_file.open("w") as f:
-        json.dump(output_data, f, indent=2)
-    print(f"\nRanking results saved to {output_file}")
+        json.dump(out_rows, f, indent=2)
+    print(f"\nRankings saved to {output_file}")
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Evaluate LLM model ranking for datasets")
-    p.add_argument("--graph-file", default="output/perfect_model_dataset_metrics.json")
-    p.add_argument("--summaries-file", default="output/readme_summaries.json")
+    p = argparse.ArgumentParser()
+    p.add_argument("--graph-data-dir", default="output/artifact_graph_data")
     p.add_argument(
         "--model",
-        choices=["openai/gpt-4o", "openai/o3", "Qwen/Qwen2.5-72B-Instruct-Turbo"],
         default="openai/gpt-4o",
+        choices=[
+            "openai/gpt-4o",
+            "openai/gpt-3.5-turbo",
+            "Qwen/Qwen2.5-72B-Instruct-Turbo",
+        ],
     )
-    p.add_argument("--seed", type=int, default=42)
     p.add_argument(
-        "--max-datasets",
+        "--hops", type=int, choices=[0, 1], default=1, help="Number of hops for neighborhood context"
+    )
+    p.add_argument(
+        "--no-info", action="store_false", dest="use_info", help="Disable using model/dataset info"
+    )
+    p.add_argument("--seed", type=int, default=42, help="Random seed")
+    p.add_argument("--candidates-per-dataset", type=int, default=10, help="Number of negative candidates per dataset")
+    p.add_argument(
+        "--max-pairs",
         type=int,
         default=5,
-        help="Maximum number of datasets to evaluate (0 for all)",
-    )
-    p.add_argument(
-        "--num-negative-samples",
-        type=int,
-        default=5,
-        help="Number of negative models to sample for each dataset",
-    )
-    p.add_argument(
-        "--max-models-to-rank",
-        type=int,
-        default=10,
-        help="Maximum number of models to rank per dataset",
+        help="Cap the number of datasets to rank (0 for no limit)",
     )
     return p.parse_args()
 
@@ -246,11 +154,11 @@ def parse_args():
 if __name__ == "__main__":
     a = parse_args()
     run(
-        graph_file=Path(a.graph_file),
-        summaries_file=Path(a.summaries_file),
+        graph_data_dir=Path(a.graph_data_dir),
         model_name=a.model,
+        hops=a.hops,
+        use_info=a.use_info,
         seed=a.seed,
-        max_datasets=a.max_datasets,
-        num_negative_samples=a.num_negative_samples,
-        max_models_to_rank=a.max_models_to_rank,
+        candidates_per_dataset=a.candidates_per_dataset,
+        max_pairs=a.max_pairs,
     )

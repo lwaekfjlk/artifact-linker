@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
 可视化模型-数据集图的脚本
+直接调用 artifact_graph.utils.graph_visualizer 中的现有函数
 """
 
 import json
@@ -11,48 +12,54 @@ import matplotlib.pyplot as plt
 import networkx as nx
 from collections import defaultdict, Counter
 
-# 可选的交互式可视化库
-try:
-    import plotly.graph_objects as go
-    PLOTLY_AVAILABLE = True
-except ImportError:
-    PLOTLY_AVAILABLE = False
+from artifact_graph.utils.graph_visualizer import visualize_graph_interactive, visualize_graph_networkx
+from artifact_graph.utils.graph_builder import load_nx_graph
 
 
-def load_graph_data(data_dir: str = "output/artifact_graph_data"):
-    """加载图数据"""
-    data_path = Path(data_dir)
+def create_display_graph(G, node_metadata, max_nodes: int = 1000):
+    """
+    创建用于显示的图，将整数ID转换为可读的名称
+    并可选地进行节点采样以提高可视化性能
+    """
+    # 如果节点太多，进行采样
+    if len(G.nodes()) > max_nodes:
+        print(f"图包含 {len(G.nodes())} 个节点，为了可视化性能，采样 {max_nodes} 个节点")
+        degrees = dict(G.degree())
+        top_nodes = sorted(degrees.keys(), key=lambda x: degrees[x], reverse=True)[:max_nodes]
+        G_sub = G.subgraph(top_nodes).copy()
+    else:
+        G_sub = G.copy()
     
-    with open(data_path / "node_metadata.json", "r") as f:
-        node_metadata = {int(k): v for k, v in json.load(f).items()}
+    # 创建一个新图，使用可读的节点名称
+    G_display = nx.Graph()
     
-    edges_data = np.load(data_path / "edges.npz")
-    edges = edges_data["edges"]
+    # 添加节点（使用名称作为节点ID）
+    for node_id in G_sub.nodes():
+        node_data = node_metadata[node_id]
+        name = node_data.get("name", f"Node_{node_id}")
+        # 截断长名称以提高可读性
+        display_name = name[:30] + "..." if len(name) > 30 else name
+        
+        G_display.add_node(display_name, 
+                          type=node_data["type"],
+                          downloads=node_data.get("downloads", 0),
+                          original_id=node_id)
     
-    with open(data_path / "edge_metadata.json", "r") as f:
-        edge_data = json.load(f)
-        edge_metadata = {}
-        for key_str, value in edge_data.items():
-            node_a, node_b = map(int, key_str.split(","))
-            edge_metadata[(node_a, node_b)] = value
+    # 添加边
+    id_to_name = {}
+    for node_id in G_sub.nodes():
+        node_data = node_metadata[node_id]
+        name = node_data.get("name", f"Node_{node_id}")
+        display_name = name[:30] + "..." if len(name) > 30 else name
+        id_to_name[node_id] = display_name
     
-    print(f"Loaded graph: {len(node_metadata)} nodes, {len(edges)} edges")
-    return node_metadata, edges, edge_metadata
-
-
-def create_networkx_graph(node_metadata, edges, edge_metadata):
-    """创建NetworkX图对象"""
-    G = nx.Graph()
-
-    for node_id, data in node_metadata.items():
-        G.add_node(node_id, **data)
+    for u, v in G_sub.edges():
+        u_name = id_to_name[u]
+        v_name = id_to_name[v]
+        G_display.add_edge(u_name, v_name)
     
-    for edge in edges:
-        u, v = int(edge[0]), int(edge[1])
-        edge_meta = edge_metadata.get((u, v), {})
-        G.add_edge(u, v, **edge_meta)
-
-    return G
+    print(f"创建了用于显示的图：{G_display.number_of_nodes()} 个节点，{G_display.number_of_edges()} 条边")
+    return G_display
 
 
 def plot_basic_statistics(node_metadata, edges, output_dir: str = "output/visualizations"):
@@ -115,175 +122,95 @@ def plot_basic_statistics(node_metadata, edges, output_dir: str = "output/visual
     return fig
 
 
-def plot_network_layout(G, node_metadata, output_dir: str = "output/visualizations", 
-                       max_nodes: int = 500):
-    """绘制网络布局图"""
+def create_network_visualizations(G_display, output_dir: str = "output/visualizations"):
+    """创建网络可视化，调用现有的可视化函数"""
     output_path = Path(output_dir)
     output_path.mkdir(exist_ok=True, parents=True)
     
-    # 如果节点太多，进行采样
-    if len(G.nodes()) > max_nodes:
-        print(f"Sampling {max_nodes} nodes from {len(G.nodes())} total nodes")
-        degrees = dict(G.degree())
-        top_nodes = sorted(degrees.keys(), key=lambda x: degrees[x], reverse=True)[:max_nodes]
-        G_sub = G.subgraph(top_nodes).copy()
-    else:
-        G_sub = G
+    # 1. 创建静态网络图（使用 artifact_graph 的 visualize_graph_networkx）
+    static_output = output_path / "network_layout.png"
+    print("创建静态网络布局图...")
+    visualize_graph_networkx(
+        G_display,
+        output_file=str(static_output),
+        layout="spring",
+        figsize=(16, 12),
+        node_size_scale=200,
+        show_labels=True,
+        label_font_size=8,
+        title="Model-Dataset Graph Network Layout",
+        dpi=300
+    )
+    print(f"静态网络图已保存到 {static_output}")
     
-    # 计算布局
-    pos = nx.spring_layout(G_sub, k=1, iterations=50)
-    
-    # 分离模型和数据集节点
-    model_nodes = [n for n in G_sub.nodes() if node_metadata[n]["type"] == "model"]
-    dataset_nodes = [n for n in G_sub.nodes() if node_metadata[n]["type"] == "dataset"]
-    
-    # 创建图
-    plt.figure(figsize=(16, 12))
-    
-    # 绘制边
-    nx.draw_networkx_edges(G_sub, pos, alpha=0.3, width=0.5, edge_color='gray')
-    
-    # 绘制节点
-    nx.draw_networkx_nodes(G_sub, pos, nodelist=model_nodes, 
-                          node_color='lightblue', node_size=100, alpha=0.8, label='Models')
-    nx.draw_networkx_nodes(G_sub, pos, nodelist=dataset_nodes, 
-                          node_color='lightcoral', node_size=100, alpha=0.8, label='Datasets')
-    
-    plt.title(f'Model-Dataset Graph Network Layout\n'
-              f'{len(model_nodes)} models, {len(dataset_nodes)} datasets, {G_sub.number_of_edges()} edges')
-    plt.legend()
-    plt.axis('off')
-    
-    # 保存图
-    plt.savefig(output_path / "network_layout.png", dpi=300, bbox_inches='tight')
-    print(f"Saved network layout to {output_path}/network_layout.png")
-    
-    return plt.gcf()
-
-
-def create_interactive_plot(node_metadata, edges, edge_metadata, output_dir: str = "output/visualizations"):
-    """创建交互式可视化"""
-    if not PLOTLY_AVAILABLE:
-        print("Plotly not available. Skipping interactive plot.")
-        return None
-    
-    output_path = Path(output_dir)
-    output_path.mkdir(exist_ok=True, parents=True)
-    
-    # 创建NetworkX图用于布局计算
-    G = create_networkx_graph(node_metadata, edges, edge_metadata)
-    
-    # 采样节点（如果太多）
-    if len(G.nodes()) > 1000:
-        degrees = dict(G.degree())
-        top_nodes = sorted(degrees.keys(), key=lambda x: degrees[x], reverse=True)[:1000]
-        G = G.subgraph(top_nodes).copy()
-    
-    pos = nx.spring_layout(G, k=1, iterations=50)
-    
-    # 准备边数据
-    edge_trace = go.Scatter(x=[], y=[], mode='lines', line=dict(width=0.5, color='gray'),
-                           hoverinfo='none', showlegend=False)
-    
-    for edge in G.edges():
-        x0, y0 = pos[edge[0]]
-        x1, y1 = pos[edge[1]]
-        edge_trace['x'] += (x0, x1, None)
-        edge_trace['y'] += (y0, y1, None)
-    
-    # 准备节点数据
-    node_trace = go.Scatter(x=[], y=[], mode='markers', text=[], 
-                           marker=dict(size=[], color=[], colorscale='Viridis'),
-                           hovertemplate='<b>%{text}</b><br>Type: %{customdata[0]}<br>Downloads: %{customdata[1]}<extra></extra>')
-    
-    node_colors = []
-    node_info = []
-    
-    for node in G.nodes():
-        x, y = pos[node]
-        node_data = node_metadata[node]
-        name = node_data["name"]
-        node_type = node_data["type"]
-        downloads = node_data["downloads"]
-        
-        node_trace['x'] += (x,)
-        node_trace['y'] += (y,)
-        node_trace['text'] += (name[:20] + "..." if len(name) > 20 else name,)
-        
-        # 颜色编码：模型=0, 数据集=1
-        color = 0 if node_type == "model" else 1
-        node_colors.append(color)
-        
-        # 节点大小基于度数
-        size = max(5, min(20, G.degree(node) * 2))
-        node_trace['marker']['size'] += (size,)
-        
-        node_info.append([node_type, downloads])
-    
-    node_trace['marker']['color'] = node_colors
-    node_trace['customdata'] = node_info
-    
-    # 创建图形
-    fig = go.Figure(data=[edge_trace, node_trace],
-                   layout=go.Layout(
-                       title='Interactive Model-Dataset Graph',
-                       titlefont_size=16,
-                       showlegend=False,
-                       hovermode='closest',
-                       margin=dict(b=20,l=5,r=5,t=40),
-                       xaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
-                       yaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
-                       plot_bgcolor='white'
-                   ))
-    
-    # 保存交互式图
-    html_file = output_path / "interactive_graph.html"
-    fig.write_html(str(html_file))
-    print(f"Saved interactive plot to {html_file}")
-    
-    return fig
+    # 2. 创建交互式图（使用 artifact_graph 的 visualize_graph_interactive）
+    try:
+        interactive_output = output_path / "interactive_graph.html"
+        print("创建交互式网络图...")
+        visualize_graph_interactive(G_display, str(interactive_output))
+        print(f"交互式网络图已保存到 {interactive_output}")
+    except Exception as e:
+        print(f"交互式可视化失败: {e}")
+        print("请确保已安装 pyvis: pip install pyvis")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Visualize model-dataset graph")
-    parser.add_argument("--data-dir", default="output/artifact_graph_data", 
-                       help="Directory containing graph data")
+    parser = argparse.ArgumentParser(description="可视化模型-数据集图")
+    parser.add_argument("--graph-data-dir", default="output/artifact_graph_data", 
+                       help="图数据目录")
     parser.add_argument("--output-dir", default="output/visualizations", 
-                       help="Output directory for visualizations")
-    parser.add_argument("--max-nodes", type=int, default=500,
-                       help="Maximum nodes to show in network layout")
+                       help="可视化输出目录")
+    parser.add_argument("--max-nodes", type=int, default=3000,
+                       help="网络可视化中显示的最大节点数")
+    parser.add_argument("--skip-stats", action="store_true",
+                       help="跳过统计图表生成")
     parser.add_argument("--skip-interactive", action="store_true",
-                       help="Skip interactive visualizations")
-    
+                       help="跳过交互式可视化")
+
     args = parser.parse_args()
+
+    try:
+        # 使用 artifact_graph 的 load_nx_graph 函数加载数据
+        print("正在加载图数据...")
+        G, node_metadata, edge_metadata = load_nx_graph(args.graph_data_dir)
+        
+        print(f"成功加载图：{G.number_of_nodes()} 个节点，{G.number_of_edges()} 条边")
+        
+        # 创建输出目录
+        output_path = Path(args.output_dir)
+        output_path.mkdir(exist_ok=True, parents=True)
+        
+        # 1. 基本统计图表（可选）
+        if not args.skip_stats:
+            print("正在生成基本统计图表...")
+            # 需要构造 edges 数组用于统计
+            edges = [[u, v] for u, v in G.edges()]
+            plot_basic_statistics(node_metadata, edges, args.output_dir)
+        
+        # 2. 创建用于显示的图（将整数ID转换为可读名称）
+        print("正在准备显示图...")
+        G_display = create_display_graph(G, node_metadata, args.max_nodes)
+        
+        # 3. 网络可视化（静态和交互式）
+        print("正在创建网络可视化...")
+        create_network_visualizations(G_display, args.output_dir)
+        
+        print(f"\n✅ 可视化完成！请查看 {args.output_dir} 目录")
+        print("生成的文件:")
+        if not args.skip_stats:
+            print("  - graph_statistics.png: 基本统计图表")
+        print("  - network_layout.png: 静态网络布局图")
+        if not args.skip_interactive:
+            print("  - interactive_graph.html: 交互式网络图")
+            
+    except Exception as e:
+        print(f"❌ 可视化过程中出现错误: {e}")
+        import traceback
+        traceback.print_exc()
+        return 1
     
-    # 加载数据
-    print("Loading graph data...")
-    node_metadata, edges, edge_metadata = load_graph_data(args.data_dir)
-    
-    # 创建NetworkX图
-    G = create_networkx_graph(node_metadata, edges, edge_metadata)
-    
-    # 基本统计图表
-    print("Creating basic statistics plots...")
-    plot_basic_statistics(node_metadata, edges, args.output_dir)
-    
-    # 网络布局图
-    print("Creating network layout plot...")
-    plot_network_layout(G, node_metadata, args.output_dir, args.max_nodes)
-    
-    # 交互式可视化
-    if not args.skip_interactive and PLOTLY_AVAILABLE:
-        print("Creating interactive plot...")
-        create_interactive_plot(node_metadata, edges, edge_metadata, args.output_dir)
-    
-    print(f"\nVisualization completed! Check {args.output_dir} for output files.")
-    print("Generated files:")
-    print("  - graph_statistics.png: Basic statistics and distributions")
-    print("  - network_layout.png: Network layout visualization")
-    if PLOTLY_AVAILABLE and not args.skip_interactive:
-        print("  - interactive_graph.html: Interactive network plot")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    exit(main())

@@ -58,28 +58,50 @@ def prepare_link_predictor_dataset(
 
 
 def prepare_attribute_predictor_dataset(
-    G: nx.Graph, metric_name: str
-) -> Tuple[List[Edge], List[float]]:
+    G: nx.Graph, metric_name: str = None
+) -> Tuple[List[Edge], List[float], List[str]]:
     edges_to_predict: List[Edge] = []
     true_metrics: List[float] = []
+    metric_names: List[str] = []
 
     for u, v, data in G.edges(data=True):
-        if metric_name in data:
-            u_type = G.nodes[u].get("type")
-            v_type = G.nodes[v].get("type")
-
-            # Ensure consistent (model, dataset) order
-            if u_type == "model" and v_type == "dataset":
-                edges_to_predict.append((u, v))
+        u_type = G.nodes[u].get("type")
+        v_type = G.nodes[v].get("type")
+        
+        # Only process model-dataset edges
+        if not ((u_type == "model" and v_type == "dataset") or 
+                (v_type == "model" and u_type == "dataset")):
+            continue
+            
+        # Determine edge order (model, dataset)
+        if u_type == "model" and v_type == "dataset":
+            edge = (u, v)
+        elif v_type == "model" and u_type == "dataset":
+            edge = (v, u)
+        else:
+            continue
+        
+        if metric_name is not None:
+            # Use specified metric if available
+            if metric_name in data:
+                edges_to_predict.append(edge)
                 true_metrics.append(float(data[metric_name]))
-            elif v_type == "model" and u_type == "dataset":
-                edges_to_predict.append((v, u))
-                true_metrics.append(float(data[metric_name]))
+                metric_names.append(metric_name)
+        else:
+            # Use ALL available numeric metrics
+            for key, value in data.items():
+                if isinstance(value, (int, float)):
+                    edges_to_predict.append(edge)
+                    true_metrics.append(float(value))
+                    metric_names.append(key)
 
     if not edges_to_predict:
-        print(f"Warning: No edges found with the metric '{metric_name}' in the graph.")
+        if metric_name:
+            print(f"Warning: No edges found with the metric '{metric_name}' in the graph.")
+        else:
+            print("Warning: No edges found with any numeric metrics in the graph.")
 
-    return edges_to_predict, true_metrics
+    return edges_to_predict, true_metrics, metric_names
 
 
 def prepare_link_ranker_dataset(
@@ -129,34 +151,44 @@ def prepare_link_ranker_dataset(
 
 def prepare_attribute_ranker_dataset(
     G: nx.Graph, metric_name: str
-) -> List[Tuple[int, int, float]]:
+) -> Dict[int, List[Tuple[int, float]]]:
     """
-    Prepare dataset for attribute ranking: all positive edges with their metric values.
+    Prepare dataset for attribute ranking: for each dataset, find all connected models
+    and their corresponding metric values.
     
     Args:
         G: NetworkX graph with integer node IDs and edge attributes.
         metric_name: The name of the edge attribute to extract.
         
     Returns:
-        List of (model_id, dataset_id, metric_value) tuples for ranking.
+        Dict mapping dataset_id to a list of (model_id, metric_value) tuples.
     """
-    ranking_data = []
+    from collections import defaultdict
+    ranking_data = defaultdict(list)
     
     for u, v, data in G.edges(data=True):
         if metric_name in data:
             u_type = G.nodes[u].get("type")
             v_type = G.nodes[v].get("type")
             
-            # Ensure consistent (model, dataset) order
+            model_id, dataset_id = (None, None)
             if u_type == "model" and v_type == "dataset":
-                ranking_data.append((u, v, float(data[metric_name])))
+                model_id, dataset_id = u, v
             elif v_type == "model" and u_type == "dataset":
-                ranking_data.append((v, u, float(data[metric_name])))
-    
-    # Sort by metric value (descending order for ranking)
-    ranking_data.sort(key=lambda x: x[2], reverse=True)
-    
-    return ranking_data
+                model_id, dataset_id = v, u
+
+            if model_id is not None and dataset_id is not None:
+                metric_value = float(data[metric_name])
+                ranking_data[dataset_id].append((model_id, metric_value))
+                
+    # Sort models within each dataset by metric value (descending) for ground truth
+    for dataset_id in ranking_data:
+        ranking_data[dataset_id].sort(key=lambda x: x[1], reverse=True)
+
+    if not ranking_data:
+        print(f"Warning: No edges found with the metric '{metric_name}' in the graph.")
+        
+    return dict(ranking_data)
 
 
 def create_safe_filename(model_name: str) -> str:

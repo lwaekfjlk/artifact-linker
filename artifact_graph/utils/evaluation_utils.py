@@ -85,6 +85,46 @@ def calculate_map(ranked_items: List[Any], relevant_items: set, k: Optional[int]
     return precision_sum / len(relevant_items) if relevant_items else 0.0
 
 
+def calculate_recall_at_k(ranked_items: List[Any], relevant_items: set, k: int) -> float:
+    """
+    Calculate Recall@K.
+    
+    Args:
+        ranked_items: List of items in ranked order
+        relevant_items: Set of relevant items
+        k: Number of top items to consider
+        
+    Returns:
+        Recall@K score
+    """
+    if not relevant_items:
+        return 0.0
+    
+    top_k = ranked_items[:k]
+    relevant_in_top_k = sum(1 for item in top_k if item in relevant_items)
+    return relevant_in_top_k / len(relevant_items)
+
+
+def calculate_precision_at_k(ranked_items: List[Any], relevant_items: set, k: int) -> float:
+    """
+    Calculate Precision@K.
+    
+    Args:
+        ranked_items: List of items in ranked order
+        relevant_items: Set of relevant items
+        k: Number of top items to consider
+        
+    Returns:
+        Precision@K score
+    """
+    if k == 0:
+        return 0.0
+    
+    top_k = ranked_items[:k]
+    relevant_in_top_k = sum(1 for item in top_k if item in relevant_items)
+    return relevant_in_top_k / k
+
+
 def calculate_mrr(ranked_items: List[Any], relevant_items: set) -> float:
     """
     Calculate Mean Reciprocal Rank (MRR).
@@ -164,6 +204,73 @@ def calculate_mse(predicted_scores: List[float], true_scores: List[float]) -> fl
     
     mse = sum((p - t) ** 2 for p, t in zip(predicted_scores, true_scores)) / len(predicted_scores)
     return float(mse)
+
+
+def calculate_mae(predicted_scores: List[float], true_scores: List[float]) -> float:
+    """Calculate Mean Absolute Error."""
+    if len(predicted_scores) != len(true_scores):
+        raise ValueError("Predicted and true scores must have the same length")
+    
+    if not predicted_scores:
+        return 0.0
+    
+    mae = sum(abs(p - t) for p, t in zip(predicted_scores, true_scores)) / len(predicted_scores)
+    return float(mae)
+
+
+def calculate_rmse(predicted_scores: List[float], true_scores: List[float]) -> float:
+    """Calculate Root Mean Squared Error."""
+    mse = calculate_mse(predicted_scores, true_scores)
+    return math.sqrt(mse)
+
+
+def calculate_mape(predicted_scores: List[float], true_scores: List[float]) -> float:
+    """
+    Calculate Mean Absolute Percentage Error.
+    
+    Note: This metric is undefined when true_scores contains zeros.
+    Such values are excluded from the calculation.
+    """
+    if len(predicted_scores) != len(true_scores):
+        raise ValueError("Predicted and true scores must have the same length")
+    
+    valid_pairs = [(p, t) for p, t in zip(predicted_scores, true_scores) if t != 0]
+    
+    if not valid_pairs:
+        return float('inf')  # All true values are zero
+    
+    mape = sum(abs((t - p) / t) for p, t in valid_pairs) / len(valid_pairs) * 100
+    return mape
+
+
+def calculate_r_squared(predicted_scores: List[float], true_scores: List[float]) -> float:
+    """Calculate R-squared (coefficient of determination)."""
+    if len(predicted_scores) != len(true_scores):
+        raise ValueError("Predicted and true scores must have the same length")
+    
+    if not predicted_scores:
+        return 0.0
+    
+    # Calculate mean of true values
+    mean_true = sum(true_scores) / len(true_scores)
+    
+    # Total sum of squares
+    ss_tot = sum((t - mean_true) ** 2 for t in true_scores)
+    
+    # Residual sum of squares
+    ss_res = sum((t - p) ** 2 for p, t in zip(predicted_scores, true_scores))
+    
+    # R-squared
+    if ss_tot == 0:
+        return 1.0 if ss_res == 0 else 0.0
+    
+    r_squared = 1 - (ss_res / ss_tot)
+    return r_squared
+
+
+def calculate_mean_absolute_difference(predicted_scores: List[float], true_scores: List[float]) -> float:
+    """Calculate Mean Absolute Difference (same as MAE, included for clarity)."""
+    return calculate_mae(predicted_scores, true_scores)
 
 
 def evaluate_ranking_performance(

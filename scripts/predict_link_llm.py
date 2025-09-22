@@ -5,6 +5,7 @@ import argparse
 import json
 from pathlib import Path
 from typing import Dict, List
+from tqdm import tqdm
 
 from artifact_graph.models.llm_link_predictor import LLMLinkPredictor
 from artifact_graph.utils.graph_builder import load_nx_graph
@@ -34,15 +35,17 @@ def run(
     print(f"Total pairs to predict: {len(edges)}  (hops={hops}, use_info={use_info}, metric={metric_name})")
 
     link_predictor = LLMLinkPredictor(model_name=model_name, hop_number=hops, use_info=use_info)
-    pred_results = link_predictor.predict(
-        edges,
-        G=G,
-        node_metadata=node_metadata,
-    )
 
     out_rows = []
     y_true, y_pred = [], []
-    for (m, d), y, obj in zip(edges, labels, pred_results):
+    
+    for (m, d), y in tqdm(zip(edges, labels), total=len(edges), desc="Predicting links"):
+        obj = link_predictor.predict(
+            model_id=m,
+            dataset_id=d,
+            G=G,
+            node_metadata=node_metadata,
+        )
         row = {
             "model_id": m,
             "dataset_id": d,

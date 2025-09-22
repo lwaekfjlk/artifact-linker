@@ -17,87 +17,83 @@ class LLMLinkPredictor:
 
     def predict(
         self,
-        edge_pairs,
+        model_id: int,
+        dataset_id: int,
         G: nx.Graph,
         node_metadata: dict,
     ):
+        """Predict whether a single model should be evaluated on a single dataset."""
         node_metadata = node_metadata or {}
 
-        results = []
-        for model_id, dataset_id in tqdm(edge_pairs, desc="Predicting Links"):
-            try:
-                model_name = node_metadata.get(model_id, {}).get("name")
-                dataset_name = node_metadata.get(dataset_id, {}).get("name")
+        try:
+            model_name = node_metadata.get(model_id, {}).get("name")
+            dataset_name = node_metadata.get(dataset_id, {}).get("name")
 
-                model_info = node_metadata.get(model_id, {}).get("info")
-                dataset_info = node_metadata.get(dataset_id, {}).get("info")
+            model_info = node_metadata.get(model_id, {}).get("info")
+            dataset_info = node_metadata.get(dataset_id, {}).get("info")
 
-                model_neighbor_names = []
-                dataset_neighbor_names = []
-                model_neighbor_infos = []
-                dataset_neighbor_infos = []
-                if self.hop_number > 0 and G:
-                    # Get model's k-hop neighbors
-                    UG = G.to_undirected()
-                    neighbor_ids_1 = list(
-                        nx.single_source_shortest_path_length(
-                            UG, model_id, cutoff=self.hop_number
-                        ).keys()
-                    )
-                    neighbor_ids_2 = list(
-                        nx.single_source_shortest_path_length(
-                            UG, dataset_id, cutoff=self.hop_number
-                        ).keys()
-                    )
-                    neighbor_ids = set(neighbor_ids_1 + neighbor_ids_2)
-                    for neighbor_id in neighbor_ids:
-                        if neighbor_id == model_id or neighbor_id == dataset_id:
-                            continue
-                        if node_metadata.get(neighbor_id, {}).get("type") == "dataset":
-                            dataset_neighbor_names.append(
-                                node_metadata.get(neighbor_id, {}).get("name")
-                            )
-                            dataset_neighbor_infos.append(
-                                node_metadata.get(neighbor_id, {}).get("info")
-                            )
-                        if node_metadata.get(neighbor_id, {}).get("type") == "model":
-                            model_neighbor_names.append(
-                                node_metadata.get(neighbor_id, {}).get("name")
-                            )
-                            model_neighbor_infos.append(
-                                node_metadata.get(neighbor_id, {}).get("info")
-                            )
-
-                prompt = self._build_prompt(
-                    model_name=model_name,
-                    dataset_name=dataset_name,
-                    model_info=model_info,
-                    dataset_info=dataset_info,
-                    model_neighbor_names=model_neighbor_names,
-                    dataset_neighbor_names=dataset_neighbor_names,
-                    model_neighbor_infos=model_neighbor_infos,
-                    dataset_neighbor_infos=dataset_neighbor_infos,
+            model_neighbor_names = []
+            dataset_neighbor_names = []
+            model_neighbor_infos = []
+            dataset_neighbor_infos = []
+            if self.hop_number > 0 and G:
+                # Get model's k-hop neighbors
+                UG = G.to_undirected()
+                neighbor_ids_1 = list(
+                    nx.single_source_shortest_path_length(
+                        UG, model_id, cutoff=self.hop_number
+                    ).keys()
                 )
+                neighbor_ids_2 = list(
+                    nx.single_source_shortest_path_length(
+                        UG, dataset_id, cutoff=self.hop_number
+                    ).keys()
+                )
+                neighbor_ids = set(neighbor_ids_1 + neighbor_ids_2)
+                for neighbor_id in neighbor_ids:
+                    if neighbor_id == model_id or neighbor_id == dataset_id:
+                        continue
+                    if node_metadata.get(neighbor_id, {}).get("type") == "dataset":
+                        dataset_neighbor_names.append(
+                            node_metadata.get(neighbor_id, {}).get("name")
+                        )
+                        dataset_neighbor_infos.append(
+                            node_metadata.get(neighbor_id, {}).get("info")
+                        )
+                    if node_metadata.get(neighbor_id, {}).get("type") == "model":
+                        model_neighbor_names.append(
+                            node_metadata.get(neighbor_id, {}).get("name")
+                        )
+                        model_neighbor_infos.append(
+                            node_metadata.get(neighbor_id, {}).get("info")
+                        )
 
-                messages = [{"role": "user", "content": prompt}]
-                response = call_llm(messages, model=self.model_name, agent_name="link_predictor")
+            prompt = self._build_prompt(
+                model_name=model_name,
+                dataset_name=dataset_name,
+                model_info=model_info,
+                dataset_info=dataset_info,
+                model_neighbor_names=model_neighbor_names,
+                dataset_neighbor_names=dataset_neighbor_names,
+                model_neighbor_infos=model_neighbor_infos,
+                dataset_neighbor_infos=dataset_neighbor_infos,
+            )
 
-                if not response["success"]:
-                    print(
-                        f"Warning: LLM call failed for ({model_name}, {dataset_name}). Error: {response.get('error')}"
-                    )
-                    prediction_result = None
-                else:
-                    answer = response["content"].strip()
-                    prediction_result = self._parse_llm_answer(answer, model_name, dataset_name)
+            messages = [{"role": "user", "content": prompt}]
+            response = call_llm(messages, model=self.model_name, agent_name="link_predictor")
 
-                results.append(prediction_result)
+            if not response["success"]:
+                print(
+                    f"Warning: LLM call failed for ({model_name}, {dataset_name}). Error: {response.get('error')}"
+                )
+                return None
+            else:
+                answer = response["content"].strip()
+                return self._parse_llm_answer(answer, model_name, dataset_name)
 
-            except Exception as e:
-                print(f"Error predicting for ({model_name}, {dataset_name}): {e}")
-                results.append(None)
-
-        return results
+        except Exception as e:
+            print(f"Error predicting for ({model_id}, {dataset_id}): {e}")
+            return None
 
     def _build_prompt(
         self,

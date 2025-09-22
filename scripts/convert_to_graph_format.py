@@ -124,10 +124,16 @@ def create_edges_and_metadata(
         edges.append(edge)
         
         # Store edge metadata with edge tuple as key
+        filtered_metrics = {}
+        for metric_name, metric_value in result["metrics"].items():
+            # metric_value should be float or int should not be None or string
+            if metric_value is None or isinstance(metric_value, str) or isinstance(metric_value, dict):
+                continue
+            filtered_metrics[metric_name] = metric_value
         edge_meta = {
             "model_id": model_id,
             "dataset_id": dataset_id,
-            "metrics": result["metrics"]
+            "metrics": filtered_metrics
         }
         edge_metadata[edge] = edge_meta
     
