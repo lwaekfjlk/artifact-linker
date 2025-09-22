@@ -1,21 +1,21 @@
-from .llm_link_predictor import LLMLinkPredictor
+from .baseline_attribute_predictor import BaselineAttributePredictor
+from .baseline_attribute_ranker import BaselineAttributeRanker
+from .baseline_link_predictor import BaselineLinkPredictor
+from .baseline_link_ranker import BaselineLinkRanker
 from .llm_attribute_predictor import LLMAttributePredictor
-from .llm_link_ranker import LLMLinkRanker
 from .llm_attribute_ranker import LLMAttributeRanker
-from .baseline_predictors import (
-    DownloadBasedLinkPredictor,
-    DownloadBasedLinkRanker,
-    DownloadBasedAttributeRanker,
-    RandomBaseline
-)
+from .llm_link_predictor import LLMLinkPredictor
+from .llm_link_ranker import LLMLinkRanker
+from .random_baseline import RandomBaseline
 
 __all__ = [
     "LLMLinkPredictor",
-    "LLMAttributePredictor", 
+    "LLMAttributePredictor",
     "LLMLinkRanker",
     "LLMAttributeRanker",
-    "DownloadBasedLinkPredictor",
-    "DownloadBasedLinkRanker", 
-    "DownloadBasedAttributeRanker",
-    "RandomBaseline"
+    "BaselineLinkPredictor",
+    "BaselineLinkRanker",
+    "BaselineAttributePredictor",
+    "BaselineAttributeRanker",
+    "RandomBaseline",
 ]

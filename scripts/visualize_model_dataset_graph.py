@@ -1,298 +1,288 @@
 #!/usr/bin/env python3
 """
-Visualize model-dataset relationship graph from perfect_model_dataset_metrics.json
-
-Usage:
-    python visualize_model_dataset_graph.py [json_file_path] [output_file_path]
-    python visualize_model_dataset_graph.py --help
-
-Examples:
-    # Basic usage with default filtering
-    python visualize_model_dataset_graph.py perfect_model_dataset_metrics.json graph.html
-
-    # No filtering (show all nodes)
-    python visualize_model_dataset_graph.py perfect_model_dataset_metrics.json graph.html --no-filter
-
-    # Custom filtering
-    python visualize_model_dataset_graph.py perfect_model_dataset_metrics.json graph.html --min-downloads 5000 --max-nodes 200
+可视化模型-数据集图的脚本
 """
 
-import argparse
 import json
-import os
-import sys
-
+import argparse
+from pathlib import Path
+import numpy as np
+import matplotlib.pyplot as plt
 import networkx as nx
+from collections import defaultdict, Counter
 
-# Add parent directory to path to import graph_visualizer
-sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
-
-from artifact_graph.utils.graph_visualizer import (
-    DATASET,
-    MODEL,
-    visualize_graph_interactive,
-)
-
-
-def load_model_dataset_data(json_path):
-    """Load JSON data"""
-    if not os.path.exists(json_path):
-        print(f"❌ File not found: {json_path}")
-        return None
-
-    with open(json_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-
-    return data.get("results", [])
+# 可选的交互式可视化库
+try:
+    import plotly.graph_objects as go
+    PLOTLY_AVAILABLE = True
+except ImportError:
+    PLOTLY_AVAILABLE = False
 
 
-def create_model_dataset_graph(results, min_downloads=None, max_nodes=None):
-    """
-    Create model-dataset bipartite graph from results data
+def load_graph_data(data_dir: str = "output/artifact_graph_data"):
+    """加载图数据"""
+    data_path = Path(data_dir)
+    
+    with open(data_path / "node_metadata.json", "r") as f:
+        node_metadata = {int(k): v for k, v in json.load(f).items()}
+    
+    edges_data = np.load(data_path / "edges.npz")
+    edges = edges_data["edges"]
+    
+    with open(data_path / "edge_metadata.json", "r") as f:
+        edge_data = json.load(f)
+        edge_metadata = {}
+        for key_str, value in edge_data.items():
+            node_a, node_b = map(int, key_str.split(","))
+            edge_metadata[(node_a, node_b)] = value
+    
+    print(f"Loaded graph: {len(node_metadata)} nodes, {len(edges)} edges")
+    return node_metadata, edges, edge_metadata
 
-    Args:
-        results: List of JSON results
-        min_downloads: Minimum download threshold for filtering
-        max_nodes: Maximum number of nodes limit (for large datasets)
-    """
+
+def create_networkx_graph(node_metadata, edges, edge_metadata):
+    """创建NetworkX图对象"""
     G = nx.Graph()
 
-    # Statistics
-    model_downloads = {}
-    dataset_downloads = {}
-    connections = []
-
-    # Collect all connections and download data
-    for result in results:
-        model_id = result.get("model_id", "")
-        dataset_id = result.get("dataset_id", "")
-        model_dl = result.get("model_downloads", 0)
-        dataset_dl = result.get("dataset_downloads", 0)
-
-        if model_id and dataset_id:
-            # Record download counts
-            model_downloads[model_id] = model_dl
-            dataset_downloads[dataset_id] = dataset_dl
-
-            # Record connections
-            connections.append((model_id, dataset_id, model_dl, dataset_dl))
-
-    # Apply filtering conditions
-    if min_downloads:
-        connections = [
-            (m, d, mdl, ddl)
-            for m, d, mdl, ddl in connections
-            if mdl >= min_downloads or ddl >= min_downloads
-        ]
-
-    # Limit number of nodes (select highest download counts)
-    if max_nodes and len(connections) > max_nodes:
-        # Sort by total download count
-        connections.sort(key=lambda x: x[2] + x[3], reverse=True)
-        connections = connections[:max_nodes]
-
-    # Build graph
-    models_added = set()
-    datasets_added = set()
-
-    for model_id, dataset_id, model_dl, dataset_dl in connections:
-        # Add model node
-        if model_id not in models_added:
-            G.add_node(model_id, type=MODEL, downloads=model_dl)
-            models_added.add(model_id)
-
-        # Add dataset node
-        if dataset_id not in datasets_added:
-            G.add_node(dataset_id, type=DATASET, downloads=dataset_dl)
-            datasets_added.add(dataset_id)
-
-        # Add edge
-        G.add_edge(model_id, dataset_id)
-
-    print("📊 Graph statistics:")
-    print(f"  Total nodes: {G.number_of_nodes()}")
-    print(f"  - Models: {len(models_added)}")
-    print(f"  - Datasets: {len(datasets_added)}")
-    print(f"  Total edges: {G.number_of_edges()}")
+    for node_id, data in node_metadata.items():
+        G.add_node(node_id, **data)
+    
+    for edge in edges:
+        u, v = int(edge[0]), int(edge[1])
+        edge_meta = edge_metadata.get((u, v), {})
+        G.add_edge(u, v, **edge_meta)
 
     return G
 
 
-def extract_largest_component(G):
-    """
-    Extract the largest connected component from the graph
+def plot_basic_statistics(node_metadata, edges, output_dir: str = "output/visualizations"):
+    """绘制基本统计图表"""
+    output_path = Path(output_dir)
+    output_path.mkdir(exist_ok=True, parents=True)
+    
+    # 统计节点类型
+    node_types = [data["type"] for data in node_metadata.values()]
+    type_counts = Counter(node_types)
+    
+    # 统计下载量分布
+    model_downloads = [data["downloads"] for data in node_metadata.values() if data["type"] == "model"]
+    dataset_downloads = [data["downloads"] for data in node_metadata.values() if data["type"] == "dataset"]
+    
+    # 统计度分布
+    node_degrees = defaultdict(int)
+    for edge in edges:
+        u, v = int(edge[0]), int(edge[1])
+        node_degrees[u] += 1
+        node_degrees[v] += 1
+    
+    degree_dist = Counter(node_degrees.values())
+    
+    # 创建子图
+    fig, axes = plt.subplots(2, 2, figsize=(15, 10))
+    fig.suptitle('Model-Dataset Graph Statistics', fontsize=16)
+    
+    # 1. 节点类型分布
+    axes[0, 0].pie(type_counts.values(), labels=type_counts.keys(), autopct='%1.1f%%')
+    axes[0, 0].set_title('Node Type Distribution')
+    
+    # 2. 模型下载量分布
+    axes[0, 1].hist(model_downloads, bins=50, alpha=0.7, color='blue')
+    axes[0, 1].set_xlabel('Downloads')
+    axes[0, 1].set_ylabel('Count')
+    axes[0, 1].set_title('Model Downloads Distribution')
+    axes[0, 1].set_yscale('log')
+    
+    # 3. 数据集下载量分布
+    axes[1, 0].hist(dataset_downloads, bins=50, alpha=0.7, color='green')
+    axes[1, 0].set_xlabel('Downloads')
+    axes[1, 0].set_ylabel('Count')
+    axes[1, 0].set_title('Dataset Downloads Distribution')
+    axes[1, 0].set_yscale('log')
+    
+    # 4. 度分布
+    degrees = list(degree_dist.keys())
+    counts = list(degree_dist.values())
+    axes[1, 1].loglog(degrees, counts, 'bo-', alpha=0.7)
+    axes[1, 1].set_xlabel('Degree')
+    axes[1, 1].set_ylabel('Count')
+    axes[1, 1].set_title('Degree Distribution (Log-Log)')
+    axes[1, 1].grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    plt.savefig(output_path / "graph_statistics.png", dpi=300, bbox_inches='tight')
+    print(f"Saved statistics to {output_path}/graph_statistics.png")
+    
+    return fig
 
-    Args:
-        G: NetworkX graph
 
-    Returns:
-        NetworkX graph containing only the largest connected component
-    """
-    if G.number_of_nodes() == 0:
-        return G
+def plot_network_layout(G, node_metadata, output_dir: str = "output/visualizations", 
+                       max_nodes: int = 500):
+    """绘制网络布局图"""
+    output_path = Path(output_dir)
+    output_path.mkdir(exist_ok=True, parents=True)
+    
+    # 如果节点太多，进行采样
+    if len(G.nodes()) > max_nodes:
+        print(f"Sampling {max_nodes} nodes from {len(G.nodes())} total nodes")
+        degrees = dict(G.degree())
+        top_nodes = sorted(degrees.keys(), key=lambda x: degrees[x], reverse=True)[:max_nodes]
+        G_sub = G.subgraph(top_nodes).copy()
+    else:
+        G_sub = G
+    
+    # 计算布局
+    pos = nx.spring_layout(G_sub, k=1, iterations=50)
+    
+    # 分离模型和数据集节点
+    model_nodes = [n for n in G_sub.nodes() if node_metadata[n]["type"] == "model"]
+    dataset_nodes = [n for n in G_sub.nodes() if node_metadata[n]["type"] == "dataset"]
+    
+    # 创建图
+    plt.figure(figsize=(16, 12))
+    
+    # 绘制边
+    nx.draw_networkx_edges(G_sub, pos, alpha=0.3, width=0.5, edge_color='gray')
+    
+    # 绘制节点
+    nx.draw_networkx_nodes(G_sub, pos, nodelist=model_nodes, 
+                          node_color='lightblue', node_size=100, alpha=0.8, label='Models')
+    nx.draw_networkx_nodes(G_sub, pos, nodelist=dataset_nodes, 
+                          node_color='lightcoral', node_size=100, alpha=0.8, label='Datasets')
+    
+    plt.title(f'Model-Dataset Graph Network Layout\n'
+              f'{len(model_nodes)} models, {len(dataset_nodes)} datasets, {G_sub.number_of_edges()} edges')
+    plt.legend()
+    plt.axis('off')
+    
+    # 保存图
+    plt.savefig(output_path / "network_layout.png", dpi=300, bbox_inches='tight')
+    print(f"Saved network layout to {output_path}/network_layout.png")
+    
+    return plt.gcf()
 
-    # Get all connected components
-    connected_components = list(nx.connected_components(G))
 
-    if not connected_components:
-        return G
-
-    # Find the largest component
-    largest_component = max(connected_components, key=len)
-
-    # Create subgraph with only the largest component
-    largest_subgraph = G.subgraph(largest_component).copy()
-
-    # Print component statistics
-    print("🔗 Connected component analysis:")
-    print(f"  Total components: {len(connected_components)}")
-    print(f"  Largest component size: {len(largest_component)} nodes")
-
-    if len(connected_components) > 1:
-        component_sizes = sorted([len(cc) for cc in connected_components], reverse=True)
-        print(f"  Component sizes: {component_sizes[:10]}...")  # Show top 10
-
-        # Calculate what percentage of nodes are in the largest component
-        percentage = (len(largest_component) / G.number_of_nodes()) * 100
-        print(f"  Largest component coverage: {percentage:.1f}% of all nodes")
-
-    # Show node type breakdown for largest component
-    model_nodes = [n for n in largest_component if G.nodes[n].get("type") == MODEL]
-    dataset_nodes = [n for n in largest_component if G.nodes[n].get("type") == DATASET]
-
-    print("  Largest component composition:")
-    print(f"  - Models: {len(model_nodes)}")
-    print(f"  - Datasets: {len(dataset_nodes)}")
-    print(f"  - Edges: {largest_subgraph.number_of_edges()}")
-
-    return largest_subgraph
+def create_interactive_plot(node_metadata, edges, edge_metadata, output_dir: str = "output/visualizations"):
+    """创建交互式可视化"""
+    if not PLOTLY_AVAILABLE:
+        print("Plotly not available. Skipping interactive plot.")
+        return None
+    
+    output_path = Path(output_dir)
+    output_path.mkdir(exist_ok=True, parents=True)
+    
+    # 创建NetworkX图用于布局计算
+    G = create_networkx_graph(node_metadata, edges, edge_metadata)
+    
+    # 采样节点（如果太多）
+    if len(G.nodes()) > 1000:
+        degrees = dict(G.degree())
+        top_nodes = sorted(degrees.keys(), key=lambda x: degrees[x], reverse=True)[:1000]
+        G = G.subgraph(top_nodes).copy()
+    
+    pos = nx.spring_layout(G, k=1, iterations=50)
+    
+    # 准备边数据
+    edge_trace = go.Scatter(x=[], y=[], mode='lines', line=dict(width=0.5, color='gray'),
+                           hoverinfo='none', showlegend=False)
+    
+    for edge in G.edges():
+        x0, y0 = pos[edge[0]]
+        x1, y1 = pos[edge[1]]
+        edge_trace['x'] += (x0, x1, None)
+        edge_trace['y'] += (y0, y1, None)
+    
+    # 准备节点数据
+    node_trace = go.Scatter(x=[], y=[], mode='markers', text=[], 
+                           marker=dict(size=[], color=[], colorscale='Viridis'),
+                           hovertemplate='<b>%{text}</b><br>Type: %{customdata[0]}<br>Downloads: %{customdata[1]}<extra></extra>')
+    
+    node_colors = []
+    node_info = []
+    
+    for node in G.nodes():
+        x, y = pos[node]
+        node_data = node_metadata[node]
+        name = node_data["name"]
+        node_type = node_data["type"]
+        downloads = node_data["downloads"]
+        
+        node_trace['x'] += (x,)
+        node_trace['y'] += (y,)
+        node_trace['text'] += (name[:20] + "..." if len(name) > 20 else name,)
+        
+        # 颜色编码：模型=0, 数据集=1
+        color = 0 if node_type == "model" else 1
+        node_colors.append(color)
+        
+        # 节点大小基于度数
+        size = max(5, min(20, G.degree(node) * 2))
+        node_trace['marker']['size'] += (size,)
+        
+        node_info.append([node_type, downloads])
+    
+    node_trace['marker']['color'] = node_colors
+    node_trace['customdata'] = node_info
+    
+    # 创建图形
+    fig = go.Figure(data=[edge_trace, node_trace],
+                   layout=go.Layout(
+                       title='Interactive Model-Dataset Graph',
+                       titlefont_size=16,
+                       showlegend=False,
+                       hovermode='closest',
+                       margin=dict(b=20,l=5,r=5,t=40),
+                       xaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
+                       yaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
+                       plot_bgcolor='white'
+                   ))
+    
+    # 保存交互式图
+    html_file = output_path / "interactive_graph.html"
+    fig.write_html(str(html_file))
+    print(f"Saved interactive plot to {html_file}")
+    
+    return fig
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Visualize model-dataset relationship graph",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  # Basic usage
-  %(prog)s data.json output.html
-
-  # Only visualize the largest connected component
-  %(prog)s data.json output.html --largest-component
-
-  # Custom filtering with largest component
-  %(prog)s data.json output.html --min-downloads 5000 --largest-component
-
-  # No filtering but only largest component
-  %(prog)s data.json output.html --no-filter --largest-component
-        """,
-    )
-
-    parser.add_argument(
-        "json_path",
-        nargs="?",
-        default="perfect_model_dataset_metrics.json",
-        help="Path to JSON data file (default: perfect_model_dataset_metrics.json)",
-    )
-
-    parser.add_argument(
-        "output_file",
-        nargs="?",
-        default="model_dataset_graph.html",
-        help="Output HTML file path (default: model_dataset_graph.html)",
-    )
-
-    parser.add_argument(
-        "--min-downloads", type=int, help="Minimum download count threshold for filtering"
-    )
-
-    parser.add_argument("--max-nodes", type=int, help="Maximum number of nodes to display")
-
-    parser.add_argument(
-        "--no-filter", action="store_true", help="Disable automatic filtering for large datasets"
-    )
-
-    parser.add_argument(
-        "--largest-component",
-        action="store_true",
-        help="Only visualize the largest connected component",
-    )
-
+    parser = argparse.ArgumentParser(description="Visualize model-dataset graph")
+    parser.add_argument("--data-dir", default="output/artifact_graph_data", 
+                       help="Directory containing graph data")
+    parser.add_argument("--output-dir", default="output/visualizations", 
+                       help="Output directory for visualizations")
+    parser.add_argument("--max-nodes", type=int, default=500,
+                       help="Maximum nodes to show in network layout")
+    parser.add_argument("--skip-interactive", action="store_true",
+                       help="Skip interactive visualizations")
+    
     args = parser.parse_args()
-
-    # Convert to absolute paths
-    json_path = args.json_path
-    output_file = args.output_file
-
-    if not os.path.isabs(json_path):
-        json_path = os.path.join(os.getcwd(), json_path)
-    if not os.path.isabs(output_file):
-        output_file = os.path.join(os.getcwd(), output_file)
-
-    print(f"📁 Loading data: {json_path}")
-    print(f"📄 Output file: {output_file}")
-    print("=" * 80)
-
-    # Load data
-    results = load_model_dataset_data(json_path)
-    if not results:
-        print("❌ Failed to load data")
-        return
-
-    print(f"📊 Total results: {len(results)}")
-
-    # Determine filtering parameters
-    min_downloads = args.min_downloads
-    max_nodes = args.max_nodes
-
-    # Apply automatic filtering for large datasets if not disabled
-    if not args.no_filter and len(results) > 1000:
-        if min_downloads is None:
-            min_downloads = 1000
-        if max_nodes is None:
-            max_nodes = 50000
-        print("⚠️  Dataset is large, applying automatic filtering...")
-        print(f"   - Minimum downloads: {min_downloads}")
-        print(f"   - Maximum nodes: {max_nodes}")
-        print("   - Use --no-filter to disable automatic filtering")
-    elif args.no_filter:
-        print("🔓 Filtering disabled - showing all nodes")
-
-    if min_downloads or max_nodes:
-        print("🔽 Filtering enabled:")
-        if min_downloads:
-            print(f"   - Minimum downloads: {min_downloads}")
-        if max_nodes:
-            print(f"   - Maximum nodes: {max_nodes}")
-
-    if args.largest_component:
-        print("🔗 Largest component mode enabled")
-
-    # Create graph
-    G = create_model_dataset_graph(results, min_downloads, max_nodes)
-
-    if G.number_of_nodes() == 0:
-        print("❌ No nodes to visualize")
-        return
-
-    # Extract largest component if requested
-    if args.largest_component:
-        print()  # Add blank line for better formatting
-        G = extract_largest_component(G)
-
-        if G.number_of_nodes() == 0:
-            print("❌ No nodes in largest component to visualize")
-            return
-
-    # Visualize
-    print("\n🎨 Generating visualization...")
-    visualize_graph_interactive(G, output_file)
-
-    if args.largest_component:
-        print("\n✅ Visualization complete! Showing largest connected component.")
-        print(f"   Open in browser: {output_file}")
-    else:
-        print(f"\n✅ Visualization complete! Please open in browser: {output_file}")
+    
+    # 加载数据
+    print("Loading graph data...")
+    node_metadata, edges, edge_metadata = load_graph_data(args.data_dir)
+    
+    # 创建NetworkX图
+    G = create_networkx_graph(node_metadata, edges, edge_metadata)
+    
+    # 基本统计图表
+    print("Creating basic statistics plots...")
+    plot_basic_statistics(node_metadata, edges, args.output_dir)
+    
+    # 网络布局图
+    print("Creating network layout plot...")
+    plot_network_layout(G, node_metadata, args.output_dir, args.max_nodes)
+    
+    # 交互式可视化
+    if not args.skip_interactive and PLOTLY_AVAILABLE:
+        print("Creating interactive plot...")
+        create_interactive_plot(node_metadata, edges, edge_metadata, args.output_dir)
+    
+    print(f"\nVisualization completed! Check {args.output_dir} for output files.")
+    print("Generated files:")
+    print("  - graph_statistics.png: Basic statistics and distributions")
+    print("  - network_layout.png: Network layout visualization")
+    if PLOTLY_AVAILABLE and not args.skip_interactive:
+        print("  - interactive_graph.html: Interactive network plot")
 
 
 if __name__ == "__main__":

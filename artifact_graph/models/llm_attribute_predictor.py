@@ -1,84 +1,78 @@
 from __future__ import annotations
-import json
-from typing import Any, Dict, List, Optional
+
+import networkx as nx
 from tqdm import tqdm
+
 from artifact_graph.utils.llm_client import call_llm
 from artifact_graph.utils.llm_response_parser import parse_llm_response_to_json
 
 
 class LLMAttributePredictor:
     """Attribute value predictor using LLM."""
-    
-    def __init__(self, model_name="openai/gpt-3.5-turbo"):
+
+    def __init__(
+        self, model_name="openai/gpt-3.5-turbo", hop_number: int = 1, use_info: bool = True
+    ):
         self.model_name = model_name
+        self.hop_number = hop_number
+        self.use_info = use_info
 
     def predict(
         self,
         edge_pairs,
-        G=None,
-        mode="simple",
-        metric_name=None,
-        summaries: dict | None = None,
+        G: nx.Graph,
+        node_metadata: dict,
+        edge_metadata: dict,
+        metric_name: str,
     ):
         """Predict attribute values for model-dataset pairs."""
-        if mode == "neighborhood":
-            if not metric_name:
-                raise ValueError(
-                    "A specific metric_name must be provided for 'neighborhood' mode."
-                )
-            if not G:
-                raise ValueError("A graph G must be provided for 'neighborhood' mode.")
-
-        summaries = summaries or {}
-        if not summaries:
-            print("Warning: No summaries provided. Proceeding without README summaries.")
-
         results = []
-        for model_name, dataset_name in tqdm(edge_pairs, desc="Predicting Attributes"):
+        for model_id, dataset_id in tqdm(edge_pairs, desc="Predicting Attributes"):
             try:
-                model_card = summaries.get('models', {}).get(model_name, {}).get('model_info')
-                if not model_card:
-                    print(f"Warning: Could not find summary for model {model_name}")
-
-                dataset_card = summaries.get('datasets', {}).get(dataset_name, {}).get('model_info')
-                if not dataset_card:
-                    print(f"Warning: Could not find summary for dataset {dataset_name}")
+                model_name = node_metadata.get(model_id, {}).get("name")
+                dataset_name = node_metadata.get(dataset_id, {}).get("name")
+                model_info = node_metadata.get(model_id, {}).get("info")
+                dataset_info = node_metadata.get(dataset_id, {}).get("info")
 
                 model_neighbors = None
                 dataset_neighbors = None
-                if mode == "neighborhood" and G:
+                if self.hop_number > 0:
                     model_neighbors = []
-                    for neighbor in G.neighbors(model_name):
+                    for neighbor_id in G.neighbors(model_id):
+                        edge_key = tuple(sorted((model_id, neighbor_id)))
                         if (
-                            neighbor != dataset_name
-                            and G.nodes[neighbor].get("type") == "dataset"
-                            and metric_name in G[model_name][neighbor]
+                            neighbor_id != dataset_id
+                            and G.nodes[neighbor_id].get("type") == "dataset"
+                            and metric_name in G.edges[model_id, neighbor_id]
                         ):
-                            model_neighbors.append(
-                                (neighbor, G[model_name][neighbor][metric_name])
-                            )
+                            neighbor_name = node_metadata.get(neighbor_id, {}).get("name")
+                            metric_val = G.edges[model_id, neighbor_id][metric_name]
+                            meta = edge_metadata.get(edge_key, {})
+                            model_neighbors.append((neighbor_name, metric_val, meta))
 
                     dataset_neighbors = []
-                    for neighbor in G.neighbors(dataset_name):
+                    for neighbor_id in G.neighbors(dataset_id):
+                        edge_key = tuple(sorted((neighbor_id, dataset_id)))
                         if (
-                            neighbor != model_name
-                            and G.nodes[neighbor].get("type") == "model"
-                            and metric_name in G[neighbor][dataset_name]
+                            neighbor_id != model_id
+                            and G.nodes[neighbor_id].get("type") == "model"
+                            and metric_name in G.edges[neighbor_id, dataset_id]
                         ):
-                            dataset_neighbors.append(
-                                (neighbor, G[neighbor][dataset_name][metric_name])
-                            )
+                            neighbor_name = node_metadata.get(neighbor_id, {}).get("name")
+                            metric_val = G.edges[neighbor_id, dataset_id][metric_name]
+                            meta = edge_metadata.get(edge_key, {})
+                            dataset_neighbors.append((neighbor_name, metric_val, meta))
 
                 prompt = self._build_prompt(
                     model_name=model_name,
                     dataset_name=dataset_name,
-                    model_card=model_card,
-                    dataset_card=dataset_card,
+                    model_info=model_info,
+                    dataset_info=dataset_info,
                     model_neighbors=model_neighbors,
                     dataset_neighbors=dataset_neighbors,
-                    mode=mode,
                     metric_name=metric_name,
                 )
+                breakpoint()
 
                 messages = [{"role": "user", "content": prompt}]
                 response = call_llm(
@@ -92,14 +86,12 @@ class LLMAttributePredictor:
                     prediction_result = None
                 else:
                     answer = response["content"].strip()
-                    prediction_result = self._parse_llm_answer(
-                        answer, model_name, dataset_name
-                    )
+                    prediction_result = self._parse_llm_answer(answer, model_name, dataset_name)
 
                 results.append(prediction_result)
 
             except Exception as e:
-                print(f"Error predicting for ({model_name}, {dataset_name}): {e}")
+                print(f"Error predicting for ({model_id}, {dataset_id}): {e}")
                 results.append(None)
 
         return results
@@ -108,34 +100,36 @@ class LLMAttributePredictor:
         self,
         model_name,
         dataset_name,
-        model_card=None,
-        dataset_card=None,
+        model_info=None,
+        dataset_info=None,
         model_neighbors=None,
         dataset_neighbors=None,
-        mode="simple",
         metric_name=None,
     ):
         metric_str = metric_name if metric_name else "performance"
         prediction_instruction = f"Please predict the expected {metric_str} that this model would achieve on this dataset. Provide your answer as a JSON object with two keys: 'prediction' (a float between 0 and 1) and 'reason' (a brief explanation of your reasoning)."
 
-        prompt = f"Given a machine learning model named '{model_name}' and a dataset named '{dataset_name}'"
-        if mode != "zero-shot":
-            if model_card:
-                prompt += f"\nModel card: {model_card}"
-            if dataset_card:
-                prompt += f"\nDataset card: {dataset_card}"
+        prompt = f"Given a machine learning model named '{model_name}' and a dataset named '{dataset_name}'."
+        
+        if self.use_info:
+            if model_info:
+                prompt += f"\n\nMore information about this model: {model_info}"
+            if dataset_info:
+                prompt += f"\n\nMore information about this dataset: {dataset_info}"
 
-        if mode == "neighborhood":
+        if self.hop_number > 0:
             prompt += f"\nThe model's performance on other datasets (metric: {metric_str}):\n"
             if model_neighbors:
-                for ds, acc in model_neighbors:
-                    prompt += f"- {ds}: {acc:.2f}\n"
+                for ds, acc, meta in model_neighbors:
+                    meta_str = f" (config: {meta})" if meta else ""
+                    prompt += f"- {ds}: {acc:.2f}{meta_str}\n"
             else:
                 prompt += "- (no other datasets)\n"
             prompt += "The dataset's performance with other models:\n"
             if dataset_neighbors:
-                for mdl, acc in dataset_neighbors:
-                    prompt += f"- {mdl}: {acc:.2f}\n"
+                for mdl, acc, meta in dataset_neighbors:
+                    meta_str = f" (config: {meta})" if meta else ""
+                    prompt += f"- {mdl}: {acc:.2f}{meta_str}\n"
             else:
                 prompt += "- (no other models)\n"
 
