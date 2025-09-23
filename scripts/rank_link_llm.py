@@ -7,6 +7,8 @@ import argparse
 import json
 from pathlib import Path
 from tqdm import tqdm
+import concurrent.futures
+from functools import partial
 
 from artifact_graph.models.llm_link_ranker import LLMLinkRanker
 from artifact_graph.utils.graph_builder import load_nx_graph
@@ -14,10 +16,27 @@ from artifact_graph.utils.graph_utils import prepare_link_ranker_dataset
 from artifact_graph.utils.evaluation_utils import (
     calculate_recall_at_k,
     calculate_precision_at_k,
-    calculate_ndcg,
-    calculate_map,
-    calculate_mrr,
 )
+
+
+def rank_single_dataset(
+    dataset_id: int,
+    positive_models: list,
+    negative_candidates: list,
+    ranker: LLMLinkRanker,
+    G,
+    node_metadata: dict
+) -> dict:
+    """Rank models for a single dataset."""
+    result = ranker.rank(
+        dataset_id=dataset_id,
+        positive_models=positive_models,
+        negative_candidates=negative_candidates,
+        G=G,
+        node_metadata=node_metadata,
+    )
+    
+    return result
 
 
 def run(
@@ -28,14 +47,17 @@ def run(
     seed: int = 42,
     candidates_per_dataset: int = 10,
     max_pairs: int = 0,
+    max_workers: int = 4,
 ):
     safe_model_name = model_name.replace("/", "_")
     output_file = Path(
-        f"output/llm_link_rankings_{hops}hop_{safe_model_name}.json"
+        f"output/final_results/llm_link_rankings_{hops}hop_{safe_model_name}.json"
     )
 
     G, node_metadata, _ = load_nx_graph(graph_data_dir=str(graph_data_dir))
-    ranking_data = prepare_link_ranker_dataset(G, seed=seed, candidates_per_dataset=candidates_per_dataset)
+    ranking_data = prepare_link_ranker_dataset(
+        G, seed=seed, candidates_per_dataset=candidates_per_dataset
+    )
 
     if not ranking_data:
         print("No ranking data available")
@@ -47,25 +69,44 @@ def run(
         ranking_data = dict(ranking_items)
 
     print(f"Total datasets to rank: {len(ranking_data)} (hops={hops}, use_info={use_info})")
+    print(f"Using {max_workers} parallel workers for ranking")
 
     ranker = LLMLinkRanker(model_name=model_name, hop_number=hops, use_info=use_info)
 
+    # Create ranking function with fixed parameters
+    rank_func = partial(
+        rank_single_dataset,
+        ranker=ranker,
+        G=G,
+        node_metadata=node_metadata
+    )
+
     out_rows = []
 
-    for dataset_id, (positive_models, negative_candidates) in tqdm(
-        ranking_data.items(), 
-        total=len(ranking_data), 
-        desc="Ranking datasets"
-    ):
-        result = ranker.rank(
-            dataset_id=dataset_id,
-            positive_models=positive_models,
-            negative_candidates=negative_candidates,
-            G=G,
-            node_metadata=node_metadata,
-        )
+    # Prepare tasks for parallel processing
+    tasks = list(ranking_data.items())
+    
+    # Process rankings in parallel
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        # Submit all tasks
+        future_to_task = {
+            executor.submit(rank_func, dataset_id, positive_models, negative_candidates): dataset_id
+            for dataset_id, (positive_models, negative_candidates) in tasks
+        }
         
-        out_rows.append(result)
+        # Process results as they complete
+        for future in tqdm(concurrent.futures.as_completed(future_to_task), 
+                          total=len(tasks), 
+                          desc="Ranking datasets"):
+            try:
+                result = future.result()
+                out_rows.append(result)
+                
+            except Exception as e:
+                dataset_id = future_to_task[future]
+                print(f"Error ranking dataset {dataset_id}: {e}")
+                # Add failed result
+                out_rows.append(None)
 
     # Calculate evaluation metrics
     print("\n--- Link Ranking Metrics ---")
@@ -77,9 +118,6 @@ def run(
         
         all_metrics = {f"recall@{k}": [] for k in k_values}
         all_metrics.update({f"precision@{k}": [] for k in k_values})
-        all_metrics.update({f"ndcg@{k}": [] for k in k_values})
-        all_metrics["map"] = []
-        all_metrics["mrr"] = []
         
         for result in valid_results:
             # Use the actual field names from the result
@@ -91,18 +129,9 @@ def run(
                 for k in k_values:
                     recall_k = calculate_recall_at_k(predicted_model_ids, positive_models, k)
                     precision_k = calculate_precision_at_k(predicted_model_ids, positive_models, k)
-                    ndcg_k = calculate_ndcg(predicted_model_ids, positive_models, k)
                     
                     all_metrics[f"recall@{k}"].append(recall_k)
                     all_metrics[f"precision@{k}"].append(precision_k)
-                    all_metrics[f"ndcg@{k}"].append(ndcg_k)
-                
-                # Calculate MAP and MRR
-                map_score = calculate_map(predicted_model_ids, positive_models)
-                mrr_score = calculate_mrr(predicted_model_ids, positive_models)
-                
-                all_metrics["map"].append(map_score)
-                all_metrics["mrr"].append(mrr_score)
         
         # Print average metrics
         for metric_name, values in all_metrics.items():
@@ -116,9 +145,24 @@ def run(
     
     print("------------------------------")
 
+    # Convert numpy types to native Python types for JSON serialization
+    def convert_numpy_types(obj):
+        if isinstance(obj, dict):
+            return {k: convert_numpy_types(v) for k, v in obj.items()}
+        elif isinstance(obj, list):
+            return [convert_numpy_types(v) for v in obj]
+        elif hasattr(obj, 'item'):  # numpy scalar
+            return obj.item()
+        elif hasattr(obj, 'tolist'):  # numpy array
+            return obj.tolist()
+        else:
+            return obj
+    
+    serializable_rows = convert_numpy_types(out_rows)
+    
     output_file.parent.mkdir(parents=True, exist_ok=True)
     with output_file.open("w") as f:
-        json.dump(out_rows, f, indent=2)
+        json.dump(serializable_rows, f, indent=2)
     print(f"\nRankings saved to {output_file}")
 
 
@@ -130,7 +174,7 @@ def parse_args():
         default="openai/gpt-4o",
         choices=[
             "openai/gpt-4o",
-            "openai/gpt-3.5-turbo",
+            "openai/o3",
             "Qwen/Qwen2.5-72B-Instruct-Turbo",
         ],
     )
@@ -145,8 +189,14 @@ def parse_args():
     p.add_argument(
         "--max-pairs",
         type=int,
-        default=5,
+        default=500000000,
         help="Cap the number of datasets to rank (0 for no limit)",
+    )
+    p.add_argument(
+        "--max-workers", 
+        type=int, 
+        default=4, 
+        help="Maximum number of parallel workers for LLM calls (default: 4)"
     )
     return p.parse_args()
 
@@ -161,4 +211,5 @@ if __name__ == "__main__":
         seed=a.seed,
         candidates_per_dataset=a.candidates_per_dataset,
         max_pairs=a.max_pairs,
+        max_workers=a.max_workers,
     )

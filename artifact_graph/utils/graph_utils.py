@@ -150,45 +150,91 @@ def prepare_link_ranker_dataset(
 
 
 def prepare_attribute_ranker_dataset(
-    G: nx.Graph, metric_name: str
-) -> Dict[int, List[Tuple[int, float]]]:
+    G: nx.Graph, metric_name: str | None = None
+) -> tuple[Dict[int, List[Tuple[int, float]]], Dict[int, str]]:
     """
     Prepare dataset for attribute ranking: for each dataset, find all connected models
     and their corresponding metric values.
     
     Args:
         G: NetworkX graph with integer node IDs and edge attributes.
-        metric_name: The name of the edge attribute to extract.
+        metric_name: The name of the edge attribute to extract. If None, uses the most frequent metric per dataset.
         
     Returns:
-        Dict mapping dataset_id to a list of (model_id, metric_value) tuples.
+        Tuple of (ranking_data, dataset_metrics) where:
+        - ranking_data: Dict mapping dataset_id to a list of (model_id, metric_value) tuples
+        - dataset_metrics: Dict mapping dataset_id to the metric name used for that dataset
     """
-    from collections import defaultdict
-    ranking_data = defaultdict(list)
+    from collections import defaultdict, Counter
+    
+    # First, collect all model-dataset edges and their metrics
+    dataset_edges = defaultdict(list)  # dataset_id -> [(model_id, edge_data)]
     
     for u, v, data in G.edges(data=True):
-        if metric_name in data:
-            u_type = G.nodes[u].get("type")
-            v_type = G.nodes[v].get("type")
-            
-            model_id, dataset_id = (None, None)
-            if u_type == "model" and v_type == "dataset":
-                model_id, dataset_id = u, v
-            elif v_type == "model" and u_type == "dataset":
-                model_id, dataset_id = v, u
+        u_type = G.nodes[u].get("type")
+        v_type = G.nodes[v].get("type")
+        
+        model_id, dataset_id = (None, None)
+        if u_type == "model" and v_type == "dataset":
+            model_id, dataset_id = u, v
+        elif v_type == "model" and u_type == "dataset":
+            model_id, dataset_id = v, u
 
-            if model_id is not None and dataset_id is not None:
-                metric_value = float(data[metric_name])
-                ranking_data[dataset_id].append((model_id, metric_value))
-                
-    # Sort models within each dataset by metric value (descending) for ground truth
-    for dataset_id in ranking_data:
-        ranking_data[dataset_id].sort(key=lambda x: x[1], reverse=True)
+        if model_id is not None and dataset_id is not None:
+            dataset_edges[dataset_id].append((model_id, data))
+    
+    ranking_data = {}
+    dataset_metrics = {}
+    
+    global_metric_counter = Counter()
+    
+    for dataset_id, edges in dataset_edges.items():
+        if metric_name is None:
+            # Find the most frequent metric for this specific dataset
+            metric_counter = Counter()
+            for model_id, edge_data in edges:
+                for key, value in edge_data.items():
+                    if isinstance(value, (int, float)) and not key.startswith('_'):
+                        metric_counter[key] += 1
+                        global_metric_counter[key] += 1
+            
+            if not metric_counter:
+                continue  # Skip this dataset if no numeric metrics
+            
+            selected_metric = metric_counter.most_common(1)[0][0]
+        else:
+            selected_metric = metric_name
+        
+        # Collect data for this dataset using the selected metric
+        dataset_data = []
+        for model_id, edge_data in edges:
+            if selected_metric in edge_data:
+                metric_value = float(edge_data[selected_metric])
+                dataset_data.append((model_id, metric_value))
+        
+        if dataset_data:  # Only include if we have data
+            # Sort by metric value (descending) for ground truth
+            dataset_data.sort(key=lambda x: x[1], reverse=True)
+            ranking_data[dataset_id] = dataset_data
+            dataset_metrics[dataset_id] = selected_metric
+    
+    # Print summary information
+    if metric_name is None:
+        metric_usage = Counter(dataset_metrics.values())
+        print(f"Auto-selected metrics per dataset:")
+        for metric, count in metric_usage.most_common():
+            print(f"  - {metric}: used in {count} datasets")
+    else:
+        print(f"Using specified metric '{metric_name}' for all datasets")
+        print(f"Found data for {len(ranking_data)} datasets")
 
     if not ranking_data:
-        print(f"Warning: No edges found with the metric '{metric_name}' in the graph.")
+        warning_msg = f"No data found"
+        if metric_name:
+            warning_msg += f" with metric '{metric_name}'"
+        print(f"Warning: {warning_msg}")
         
-    return dict(ranking_data)
+    return ranking_data, dataset_metrics
 
 
 def create_safe_filename(model_name: str) -> str:

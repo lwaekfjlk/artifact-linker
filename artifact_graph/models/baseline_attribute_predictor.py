@@ -1,83 +1,93 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional
+
+import networkx as nx
+import numpy as np
 
 
 class BaselineAttributePredictor:
-    """
-    Attribute predictor that predicts performance values based on model download counts.
-    Higher downloads = higher predicted performance.
-    """
+    def __init__(self, mode: str = "dataset_average"):
+        if mode not in {"global_average", "dataset_average"}:
+            raise ValueError("mode must be 'global_average' or 'dataset_average'")
+        self.mode = mode
+        self._global_average_cache: Dict[str, float] = {}
 
-    def __init__(self, min_score: float = 0.1, max_score: float = 0.9):
-        self.min_score = min_score
-        self.max_score = max_score
+    def _calculate_global_average(
+        self, G: nx.Graph, model_id: int, dataset_id: int, metric_name: str, edge_metadata: dict
+    ) -> tuple[float, int]:
+        cache_key = f"{metric_name}_{model_id}_{dataset_id}"
+        if cache_key in self._global_average_cache:
+            return self._global_average_cache[cache_key], -1
+
+        scores = []
+        for u, v in G.edges():
+            # Skip the target edge itself
+            if {u, v} == {model_id, dataset_id}:
+                continue
+            
+            # Get edge metadata
+            edge_key = (u, v)
+            if edge_key not in edge_metadata:
+                edge_key = (v, u)  # Try reverse order
+            
+            if edge_key in edge_metadata:
+                edge_data = edge_metadata[edge_key]
+                if "metrics" in edge_data and metric_name in edge_data["metrics"]:
+                    scores.append(float(edge_data["metrics"][metric_name]))
+        
+        avg = float(np.mean(scores)) if scores else 0.5
+        self._global_average_cache[cache_key] = avg
+        return avg, len(scores)
+
+    def _calculate_dataset_average(
+        self, G: nx.Graph, dataset_id: int, exclude_model_id: int, metric_name: str, edge_metadata: dict
+    ) -> tuple[float, int]:
+        scores = []
+        for model_id in G.neighbors(dataset_id):
+            # Skip the target model
+            if model_id == exclude_model_id:
+                continue
+            
+            # Only consider model nodes
+            if G.nodes[model_id].get("type") == "model":
+                # Get edge metadata for this model-dataset pair
+                edge_key = (model_id, dataset_id)
+                if edge_key not in edge_metadata:
+                    edge_key = (dataset_id, model_id)  # Try reverse order
+                
+                if edge_key in edge_metadata:
+                    edge_data = edge_metadata[edge_key]
+                    if "metrics" in edge_data and metric_name in edge_data["metrics"]:
+                        scores.append(float(edge_data["metrics"][metric_name]))
+        
+        avg = float(np.mean(scores)) if scores else 0.5
+        return avg, len(scores)
 
     def predict(
         self,
-        edge_pairs: List[Tuple[str, str]],
-        G=None,
-        mode="simple",
-        metric_name=None,
-        summaries: dict | None = None,
-    ) -> List[Optional[Dict[str, Any]]]:
-        """
-        Predict attribute values based on model download counts.
-
-        Args:
-            edge_pairs: List of (model, dataset) pairs
-            G: Graph containing node information
-            mode: Prediction mode (ignored for baseline)
-            metric_name: Target metric name
-            summaries: Summary data (ignored for baseline)
-
-        Returns:
-            List of prediction results
-        """
-        results = []
-
-        # Get all download counts to normalize
-        all_downloads = []
-        for model_name, _ in edge_pairs:
-            if G and model_name in G.nodes:
-                downloads = G.nodes[model_name].get("downloads", 0)
-                all_downloads.append(downloads)
+        model_id: int,
+        dataset_id: int,
+        G: nx.Graph,
+        node_metadata: dict,
+        edge_metadata: dict,
+        metric_name: str,
+    ) -> Optional[Dict[str, Any]]:
+        try:
+            if self.mode == "global_average":
+                value, n = self._calculate_global_average(G, model_id, dataset_id, metric_name, edge_metadata)
+                reason = (
+                    f"Global average of '{metric_name}' from {n if n >= 0 else 'cached'} edges."
+                )
             else:
-                all_downloads.append(0)
+                value, n = self._calculate_dataset_average(G, dataset_id, model_id, metric_name, edge_metadata)
+                dataset_name = node_metadata.get(dataset_id, {}).get("name", f"ID_{dataset_id}")
+                reason = f"Average of '{metric_name}' from {n} other models on '{dataset_name}'."
 
-        # Calculate normalization range
-        if all_downloads:
-            max_downloads = max(all_downloads)
-            min_downloads = min(all_downloads)
-            download_range = max_downloads - min_downloads if max_downloads > min_downloads else 1
-        else:
-            max_downloads = min_downloads = download_range = 1
-
-        for i, (model_name, dataset_name) in enumerate(edge_pairs):
-            try:
-                downloads = all_downloads[i]
-
-                # Normalize downloads to score range
-                if download_range > 0:
-                    normalized_score = self.min_score + (self.max_score - self.min_score) * (
-                        downloads - min_downloads
-                    ) / download_range
-                else:
-                    normalized_score = (self.min_score + self.max_score) / 2
-
-                reason = f"Model {model_name} has {downloads} downloads, normalized to score {normalized_score:.3f}"
-
-                result = {
-                    "prediction": round(normalized_score, 3),
-                    "reason": reason,
-                    "downloads": downloads,
-                    "metric_name": metric_name or "unknown",
-                }
-                results.append(result)
-
-            except Exception as e:
-                print(f"Error predicting for ({model_name}, {dataset_name}): {e}")
-                results.append(None)
-
-        return results
+            return {"prediction": value, "reason": reason}
+        except Exception as e:
+            model_name = node_metadata.get(model_id, {}).get("name", f"ID_{model_id}")
+            dataset_name = node_metadata.get(dataset_id, {}).get("name", f"ID_{dataset_id}")
+            print(f"Error predicting for ({model_name}, {dataset_name}): {e}")
+            return None

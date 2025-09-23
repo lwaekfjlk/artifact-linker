@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, List, Any
 
 import networkx as nx
 import numpy as np
@@ -31,19 +31,28 @@ def load_nx_graph(
     graph_data_dir: str = "output/artifact_graph_data",
 ) -> Tuple[nx.Graph, Dict, Dict]:
     node_metadata, edges, edge_metadata = _load_graph_raw_data(graph_data_dir)
-    
+
+    #filtered_edges, normalized_edge_metadata = _filter_and_normalize_edges(
+    #    edges, edge_metadata
+    #)
+    filtered_edges = edges
+    normalized_edge_metadata = edge_metadata
+
     G = nx.Graph()
-    
-    for node_id, data in node_metadata.items():
+
+    int_node_metadata = {int(k): v for k, v in node_metadata.items()}
+    for node_id, data in int_node_metadata.items():
         G.add_node(node_id, **data)
 
-    for edge in edges:
-        u, v = int(edge[0]), int(edge[1])
-        edge_meta = edge_metadata.get((u, v), {})
-        G.add_edge(u, v, **edge_meta.get("metrics", {}))
-    
-    print(f"Loaded NetworkX graph: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
-    return G, node_metadata, edge_metadata
+    for u, v in filtered_edges:
+        edge_meta = normalized_edge_metadata.get((u, v), {})
+        metrics = edge_meta.get("metrics", {})
+        G.add_edge(u, v, **metrics)
+
+    print(
+        f"Loaded NetworkX graph: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges (after filtering)"
+    )
+    return G, int_node_metadata, normalized_edge_metadata
 
 
 def load_pyg_graph(

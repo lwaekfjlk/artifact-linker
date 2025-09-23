@@ -51,15 +51,46 @@ class LLMAttributeRanker:
             models_shuffled = models_to_rank.copy()
             random.shuffle(models_shuffled)
 
-            # Extract model information
+            # Extract model information and their neighbors
             model_info_map = {}
             for model_id, true_value in models_shuffled:
                 model_name = node_metadata.get(model_id, {}).get("name")
                 model_info_text = node_metadata.get(model_id, {}).get("info")
+                
+                # Get model neighbors if hop_number > 0 (limit to 3 neighbors max)
+                model_neighbors = None
+                if self.hop_number > 0:
+                    model_neighbors = []
+                    for neighbor_id in G.neighbors(model_id):
+                        if len(model_neighbors) >= 3:  # Limit to 3 neighbors
+                            break
+                            
+                        edge_key = tuple(sorted((model_id, neighbor_id)))
+                        if (
+                            neighbor_id != dataset_id
+                            and G.nodes[neighbor_id].get("type") == "dataset"
+                        ):
+                            neighbor_name = node_metadata.get(neighbor_id, {}).get("name")
+                            edge_attrs = G.edges[model_id, neighbor_id]
+                            edge_meta = edge_metadata.get(edge_key, {})
+                            
+                            all_metrics = {}
+                            if metric_name and metric_name in edge_attrs:
+                                all_metrics[metric_name] = edge_attrs[metric_name]
+                            
+                            for metric_key, metric_value in edge_attrs.items():
+                                if isinstance(metric_value, (int, float)) and metric_key != metric_name:
+                                    all_metrics[metric_key] = metric_value
+                            
+                            if all_metrics:
+                                neighbor_info = node_metadata.get(neighbor_id, {}).get("info", "")
+                                model_neighbors.append((neighbor_name, all_metrics, edge_meta, neighbor_info))
+                
                 model_info_map[model_id] = {
                     "model_name": model_name,
                     "model_info": model_info_text,
                     "true_value": true_value,
+                    "model_neighbors": model_neighbors,
                 }
 
             prompt = self._build_attribute_ranking_prompt(
@@ -68,6 +99,7 @@ class LLMAttributeRanker:
 
             messages = [{"role": "user", "content": prompt}]
             response = call_llm(messages, model=self.model_name, agent_name="attribute_ranker")
+
 
             if not response["success"]:
                 print(f"Warning: LLM attribute ranking call failed. Error: {response.get('error')}")
@@ -100,23 +132,46 @@ class LLMAttributeRanker:
         model_info_map: Dict,
         metric_name: str,
     ):
-        prompt = f"For the dataset '{dataset_name}', please rank the following models based on their expected '{metric_name}' performance. Order them from best (highest score) to worst (lowest score).\n\n"
+        prompt = f"Dataset: {dataset_name}\n"
 
         if self.use_info and dataset_info:
-            prompt += f"Dataset Information:\n{dataset_info}\n\n"
+            prompt += f"\nDataset Information:\n{dataset_info}\n"
         
-        prompt += "Models to rank:\n"
+        prompt += "\nModels to rank:\n"
         for model_id, _ in models_to_rank:
             info = model_info_map[model_id]
             model_name = info["model_name"]
             model_info = info["model_info"]
-            prompt += f"- {model_name}"
+            model_neighbors = info["model_neighbors"]
+            
+            prompt += f"\n- {model_name}"
             if self.use_info and model_info:
                 prompt += f": {model_info}"
+            
+            # Add model's performance on other datasets if available
+            if self.hop_number > 0 and model_neighbors:
+                prompt += f"\n  {model_name}'s performance on other datasets:"
+                for ds_name, all_metrics, edge_meta, ds_info in model_neighbors:
+                    metrics_strs = []
+                    if metric_name in all_metrics:
+                        metrics_strs.append(f"{metric_name}: {all_metrics[metric_name]:.3f}")
+                    
+                    for metric_key, metric_value in all_metrics.items():
+                        if metric_key != metric_name:
+                            metrics_strs.append(f"{metric_key}: {metric_value:.3f}")
+                    
+                    metrics_display = ", ".join(metrics_strs)
+                    if self.use_info and ds_info:
+                        prompt += f"\n    * {ds_name}: {metrics_display} (info: {ds_info})"
+                    else:
+                        prompt += f"\n    * {ds_name}: {metrics_display}"
+            
             prompt += "\n"
 
+        # Move task description to the end
+        prompt += f"\nTask: For the dataset '{dataset_name}', please rank the above models based on their expected '{metric_name}' performance. Order them from best (highest score) to worst (lowest score).\n"
         prompt += f"\nConsider the models' capabilities and the dataset's characteristics to predict their {metric_name} performance.\n"
-        prompt += "Provide your answer as a JSON object with this structure:"
+        prompt += "\nProvide your answer as a JSON object with this structure:"
         prompt += """
 {
   "ranked_models": [
@@ -129,7 +184,6 @@ class LLMAttributeRanker:
 
 The 'ranked_models' list should contain all models, ordered from highest to lowest expected score.
 'expected_score' should be your predicted float value for the metric."""
-        breakpoint()
         return prompt
 
     def _parse_attribute_ranking_answer(
