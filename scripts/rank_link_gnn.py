@@ -1,233 +1,249 @@
 #!/usr/bin/env python3
-"""
-使用GNN进行链接排名
-
-运行GNN链接排名并评估排名质量。
-"""
-
 import sys
 import json
+import random
 import argparse
 from pathlib import Path
-from typing import Dict, List, Any, Set
-import random
+from typing import Any, Dict, List, Set, Tuple
+from types import SimpleNamespace
 
-# 添加项目根目录到路径
+import numpy as np
+import torch
+
+# local imports
 sys.path.append(str(Path(__file__).parent.parent))
-
-from artifact_graph.models import GNNLinkRanker, GNN_AVAILABLE
+from artifact_graph.utils.evaluation_utils import calculate_precision_at_k, calculate_recall_at_k
 from artifact_graph.utils.graph_builder import load_nx_graph
-from artifact_graph.utils.evaluation_utils import calculate_ndcg, calculate_map
+from artifact_graph.models.gnn_link_predictor import GNNLinkPredictor
 
 
-def prepare_ranking_data(G, seed: int = 42, max_datasets: int = 20) -> List[Dict[str, Any]]:
-    """
-    准备链接排名测试数据
-    """
-    random.seed(seed)
+# -------------------------
+# Loading helpers
+# -------------------------
+def _load_embeddings(path: Path, device: torch.device) -> torch.Tensor:
+    arr = np.load(path, allow_pickle=False)
+    if getattr(arr, "dtype", None) is not None and getattr(arr.dtype, "names", None) and "embedding" in arr.dtype.names:
+        arr = arr["embedding"]
+    return torch.from_numpy(arr).float().to(device)
+
+
+def load_model_and_train_graph(model_path: str, data_dir: str, split_dir: str):
+    """Load checkpoint, training graph (for message passing), and precompute node reps z."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    ckpt = torch.load(model_path, map_location=device)
+    if "model_config" not in ckpt or "model_state_dict" not in ckpt:
+        raise ValueError("Checkpoint missing 'model_config' or 'model_state_dict'.")
+
+    model = GNNLinkPredictor(**ckpt["model_config"]).to(device)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.eval()
+
+    droot = Path(data_dir)
+    emb_path = droot / "node_embeddings.npy"
+    train_edges_path = Path(split_dir) / "train_split" / "edges.npz"
+    if not emb_path.exists() or not train_edges_path.exists():
+        raise FileNotFoundError(f"Missing required files:\n  {emb_path}\n  {train_edges_path}")
+
+    x = _load_embeddings(emb_path, device)
+
+    # TODO: random embedding ablation
+    x = torch.randn(x.size(0), x.size(1))
+
+    edge_index = torch.from_numpy(np.load(train_edges_path)["edges"]).long().to(device)
+
+    with torch.no_grad():
+        z = model.encode(x, edge_index)
+
+    print(f"[model] loaded: {ckpt['model_config']}")
+    print(f"[data] train graph: nodes={x.shape[0]}, edges={edge_index.shape[1]}, feat_dim={x.shape[1]}")
+    return model, device, z
+
+
+def load_test_edges(split_dir: str) -> Tuple[np.ndarray, np.ndarray]:
+    test_pos = Path(split_dir) / "test_split" / "pos_edges.npz"
+    test_neg = Path(split_dir) / "test_split" / "neg_edges.npz"
+    if not test_pos.exists() or not test_neg.exists():
+        raise FileNotFoundError("Test split positive/negative edges not found.")
+    pos = np.load(test_pos)["edges"]
+    neg = np.load(test_neg)["edges"]
+    print(f"[split] test edges: pos={pos.shape[1]}, neg={neg.shape[1]}")
+    return pos, neg
+
+
+# -------------------------
+# Task construction & scoring
+# -------------------------
+def build_tasks(G, all_model_ids: Set[int], test_pos_edges: np.ndarray, max_datasets: int, num_neg_samples: int) -> List[Dict[str, Any]]:
+    """Build ranking tasks by sampling N negative candidates for each dataset's positive items."""
     
-    # 获取所有数据集
-    datasets = [node for node, data in G.nodes(data=True) if data.get("type") == "dataset"]
-    models = [node for node, data in G.nodes(data=True) if data.get("type") == "model"]
-    
-    if len(datasets) > max_datasets:
-        datasets = random.sample(datasets, max_datasets)
-    
-    ranking_tasks = []
-    
-    for dataset_id in datasets:
-        # 获取与该数据集连接的模型（正样本）
-        connected_models = []
-        for neighbor in G.neighbors(dataset_id):
-            if G.nodes[neighbor].get("type") == "model":
-                connected_models.append(neighbor)
+    # Bucket all positive edges (train/val/test) by dataset to find true negatives later
+    all_pos_by_dataset: Dict[int, Set[int]] = {}
+    for u, v in G.edges():
+        ut, vt = G.nodes[u].get("type"), G.nodes[v].get("type")
+        if ut == "dataset" and vt == "model":
+            all_pos_by_dataset.setdefault(u, set()).add(v)
+        elif ut == "model" and vt == "dataset":
+            all_pos_by_dataset.setdefault(v, set()).add(u)
+            
+    # Bucket test positive edges
+    test_pos_by_dataset: Dict[int, Set[int]] = {}
+    for i in range(test_pos_edges.shape[1]):
+        u, v = int(test_pos_edges[0, i]), int(test_pos_edges[1, i])
+        ut, vt = G.nodes.get(u, {}).get("type"), G.nodes.get(v, {}).get("type")
+        if ut == "dataset" and vt == "model":
+            test_pos_by_dataset.setdefault(u, set()).add(v)
+        elif ut == "model" and vt == "dataset":
+            test_pos_by_dataset.setdefault(v, set()).add(u)
+
+    valid_dids = list(test_pos_by_dataset.keys())
+    if len(valid_dids) > max_datasets:
+        valid_dids = random.sample(valid_dids, max_datasets)
+
+    tasks = []
+    for did in valid_dids:
+        test_pos = test_pos_by_dataset[did]
+        all_pos = all_pos_by_dataset.get(did, set())
         
-        if not connected_models:
+        # True negatives are all models MINUS any model that has ever been linked to this dataset
+        true_neg_pool = list(all_model_ids - all_pos)
+        
+        if not true_neg_pool:
             continue
-        
-        # 随机选择一些未连接的模型作为负样本
-        unconnected_models = [m for m in models if m not in connected_models]
-        
-        if unconnected_models:
-            num_negatives = min(len(connected_models) * 2, len(unconnected_models))
-            negative_candidates = random.sample(unconnected_models, num_negatives)
-        else:
-            negative_candidates = []
-        
-        if connected_models or negative_candidates:
-            ranking_tasks.append({
-                "dataset_id": dataset_id,
-                "positive_models": connected_models,
-                "negative_candidates": negative_candidates,
-                "relevant_items": set(connected_models)  # 用于评估的相关项目
-            })
+            
+        k = min(num_neg_samples, len(true_neg_pool))
+        neg_candidates = random.sample(true_neg_pool, k)
+
+        tasks.append({
+            "dataset_id": did,
+            "positive_models": list(test_pos),
+            "negative_candidates": neg_candidates,
+            "relevant_items": test_pos,  # The ground truth for this test task
+        })
+    return tasks
+
+
+@torch.no_grad()
+def rank_for_dataset(model: GNNLinkPredictor, device: torch.device, z: torch.Tensor,
+                     dataset_id: int, candidates: List[int]) -> List[Tuple[int, float]]:
+    if not candidates:
+        return []
+    pairs = torch.tensor([[dataset_id, mid] for mid in candidates], dtype=torch.long, device=device).t()
+    probs = torch.sigmoid(model.decode(z, pairs)).cpu().tolist()
     
-    return ranking_tasks
+    # Return list of (model_id, predicted_prob) sorted by probability
+    return sorted(zip(candidates, probs), key=lambda x: x[1], reverse=True)
 
 
-def evaluate_ranking(ranked_items: List[int], relevant_items: Set[int]) -> Dict[str, float]:
-    """
-    评估排名质量
-    """
-    if not relevant_items:
-        return {"ndcg@10": 0.0, "ndcg@20": 0.0, "map@10": 0.0, "map@20": 0.0}
+def eval_ranking(ranked_with_probs: List[Tuple[int, float]], relevant: Set[int], ks=(1, 3, 5, 10)) -> Dict[str, float]:
+    ranked_ids = [mid for mid, _ in ranked_with_probs] # Extract just the IDs for metric calculation
     
-    ndcg_10 = calculate_ndcg(ranked_items, relevant_items, k=10)
-    ndcg_20 = calculate_ndcg(ranked_items, relevant_items, k=20)
-    map_10 = calculate_map(ranked_items, relevant_items, k=10)
-    map_20 = calculate_map(ranked_items, relevant_items, k=20)
-    
-    return {
-        "ndcg@10": ndcg_10,
-        "ndcg@20": ndcg_20,
-        "map@10": map_10,
-        "map@20": map_20
-    }
+    out: Dict[str, float] = {}
+    for k in ks:
+        out[f"recall@{k}"] = calculate_recall_at_k(ranked_ids, relevant, k)
+        out[f"precision@{k}"] = calculate_precision_at_k(ranked_ids, relevant, k)
+    return out
 
 
+# -------------------------
+# Main
+# -------------------------
 def main():
-    parser = argparse.ArgumentParser(description="使用GNN进行链接排名")
-    parser.add_argument("--data_dir", type=str, default="scripts/output/artifact_graph_data",
-                       help="图数据目录")
-    parser.add_argument("--model_path", type=str,
-                       help="预训练GNN模型路径（可选）")
-    parser.add_argument("--output_file", type=str, default="scripts/output/gnn_link_rankings.json",
-                       help="输出文件路径")
-    parser.add_argument("--max_datasets", type=int, default=20,
-                       help="最大测试数据集数量")
-    parser.add_argument("--seed", type=int, default=42, help="随机种子")
-    
-    args = parser.parse_args()
-    
-    if not GNN_AVAILABLE:
-        print("错误：GNN模型不可用。请确保安装了PyTorch Geometric。")
-        return
-    
-    print("开始GNN链接排名...")
-    
+    ap = argparse.ArgumentParser(description="GNN link ranking on test set")
+    ap.add_argument("--model_path", type=str, required=True, help="Path to trained model checkpoint")
+    ap.add_argument("--data_dir", type=str, default="scripts/output/artifact_graph_data", help="Graph data directory")
+    ap.add_argument("--split_dir", type=str, default="scripts/output/artifact_graph_splits", help="Dir with train/val/test splits")
+    ap.add_argument("--max_datasets", type=int, default=1000000, help="Max datasets to sample for ranking")
+    ap.add_argument("--output_file", type=str, default="scripts/output/final_results/gnn_link_rankings.json", help="Output JSON file")
+    ap.add_argument("--num_neg_samples", type=int, default=10, help="Number of negative samples per dataset for ranking.")
+    ap.add_argument("--seed", type=int, default=42)
+    args = ap.parse_args()
+
+    # seeds
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+
+    # graph (for node types) + test edges (for tasks)
+    G, _, _ = load_nx_graph(args.data_dir)
+    pos_edges, neg_edges = load_test_edges(args.split_dir)
+
+    # Get all model IDs from the graph
+    all_model_ids = {node_id for node_id, data in G.nodes(data=True) if data.get("type") == "model"}
+
+    tasks = build_tasks(G, all_model_ids, pos_edges, args.max_datasets, args.num_neg_samples)
+    print(f"[tasks] built from test set: {len(tasks)}")
+
+    # model + train graph for message passing; fallback to random if it fails
     try:
-        # 设置随机种子
-        random.seed(args.seed)
-        
-        # 加载图数据
-        print("加载图数据...")
-        G, node_metadata, edge_metadata = load_nx_graph(args.data_dir)
-        print(f"图包含 {G.number_of_nodes()} 个节点和 {G.number_of_edges()} 条边")
-        
-        # 准备排名任务
-        print("准备排名任务...")
-        ranking_tasks = prepare_ranking_data(G, seed=args.seed, max_datasets=args.max_datasets)
-        
-        if not ranking_tasks:
-            print("警告：没有找到排名任务")
-            return
-        
-        print(f"准备了 {len(ranking_tasks)} 个排名任务")
-        
-        # 初始化GNN排名器
-        print("初始化GNN模型...")
-        gnn_ranker = GNNLinkRanker(model_path=args.model_path, seed=args.seed)
-        
-        # 进行排名
-        print("开始排名...")
-        all_rankings = []
-        all_evaluations = []
-        
-        for i, task in enumerate(ranking_tasks):
-            if i % 5 == 0:
-                print(f"已处理 {i}/{len(ranking_tasks)} 个排名任务")
-            
-            dataset_id = task["dataset_id"]
-            positive_models = task["positive_models"]
-            negative_candidates = task["negative_candidates"]
-            relevant_items = task["relevant_items"]
-            
-            # 使用GNN排名
-            result = gnn_ranker.rank(
-                dataset_id=dataset_id,
-                positive_models=positive_models,
-                negative_candidates=negative_candidates,
-                G=G,
-                node_metadata=node_metadata
-            )
-            
-            if result and "ranked_model_ids" in result:
-                ranked_models = result["ranked_model_ids"]
-                
-                # 评估排名质量
-                evaluation = evaluate_ranking(ranked_models, relevant_items)
-                
-                # 获取数据集名称
-                dataset_name = node_metadata.get(dataset_id, {}).get("name", f"Dataset_{dataset_id}")
-                
-                ranking_result = {
-                    "dataset_id": dataset_id,
-                    "dataset_name": dataset_name,
-                    "num_positive": len(positive_models),
-                    "num_candidates": len(negative_candidates),
-                    "ranked_models": ranked_models,
-                    "relevant_models": list(relevant_items),
-                    "evaluation": evaluation,
-                    "reasoning": result.get("reasoning", "")
-                }
-                
-                all_rankings.append(ranking_result)
-                all_evaluations.append(evaluation)
-            else:
-                # 排名失败
-                evaluation = {"ndcg@10": 0.0, "ndcg@20": 0.0, "map@10": 0.0, "map@20": 0.0}
-                
-                ranking_result = {
-                    "dataset_id": dataset_id,
-                    "dataset_name": node_metadata.get(dataset_id, {}).get("name", f"Dataset_{dataset_id}"),
-                    "num_positive": len(positive_models),
-                    "num_candidates": len(negative_candidates),
-                    "ranked_models": [],
-                    "relevant_models": list(relevant_items),
-                    "evaluation": evaluation,
-                    "reasoning": "Ranking failed"
-                }
-                
-                all_rankings.append(ranking_result)
-                all_evaluations.append(evaluation)
-        
-        # 计算平均评估指标
-        if all_evaluations:
-            avg_metrics = {}
-            for metric in ["ndcg@10", "ndcg@20", "map@10", "map@20"]:
-                values = [eval_result[metric] for eval_result in all_evaluations]
-                avg_metrics[metric] = sum(values) / len(values)
-        else:
-            avg_metrics = {"ndcg@10": 0.0, "ndcg@20": 0.0, "map@10": 0.0, "map@20": 0.0}
-        
-        # 准备结果
-        results = {
-            "model_type": "GNN Link Ranker",
-            "total_ranking_tasks": len(ranking_tasks),
-            "average_metrics": avg_metrics,
-            "model_path": args.model_path,
-            "rankings": all_rankings
-        }
-        
-        # 保存结果
-        output_path = Path(args.output_file)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        
-        with open(output_path, 'w') as f:
-            json.dump(results, f, indent=2)
-        
-        print(f"\n=== GNN链接排名结果 ===")
-        print(f"总排名任务数: {len(ranking_tasks)}")
-        print(f"平均 NDCG@10: {avg_metrics['ndcg@10']:.4f}")
-        print(f"平均 NDCG@20: {avg_metrics['ndcg@20']:.4f}")
-        print(f"平均 MAP@10: {avg_metrics['map@10']:.4f}")
-        print(f"平均 MAP@20: {avg_metrics['map@20']:.4f}")
-        print(f"结果已保存到: {output_path}")
-        
+        model, device, z = load_model_and_train_graph(args.model_path, args.data_dir, args.split_dir)
+        use_gnn = True
+        print("✅ GNN ready")
     except Exception as e:
-        print(f"排名过程中出现错误: {e}")
-        import traceback
-        traceback.print_exc()
+        print(f"⚠️  GNN load/encode failed: {e}\n🔄 Using random ranking baseline")
+        model = z = device = None
+        use_gnn = False
+
+    # inference
+    results: List[Dict[str, Any]] = []
+    detailed_rankings: List[Dict[str, Any]] = []  # New list for detailed, grouped outputs
+    for i, t in enumerate(tasks):
+        if i % 10 == 0:
+            print(f"[progress] {i}/{len(tasks)}")
+        all_models = t["positive_models"] + t["negative_candidates"]
+        if use_gnn:
+            ranked_with_probs = rank_for_dataset(model, device, z, t["dataset_id"], all_models)
+        else:
+            ranked_with_probs = sorted([(m, random.random()) for m in all_models], key=lambda x: x[1], reverse=True)
+        
+        # Store detailed ranking for this dataset
+        candidates_details = []
+        for model_id, prob in ranked_with_probs:
+            candidates_details.append({
+                "model_id": model_id,
+                "predicted_probability": prob,
+                "ground_truth_label": 1 if model_id in t["relevant_items"] else 0
+            })
+        detailed_rankings.append({
+            "dataset_id": t["dataset_id"],
+            "ranked_candidates": candidates_details
+        })
+
+        metrics = eval_ranking(ranked_with_probs, t["relevant_items"])
+        metrics["dataset_id"] = t["dataset_id"]
+        results.append(metrics)
+
+    if not results:
+        print("No valid rankings produced.")
+        return
+
+    # aggregate + print
+    keys = [f"{m}@{k}" for m in ("recall", "precision") for k in (1, 3, 5, 10)]
+    avgs = {k: float(np.mean([r[k] for r in results if k in r])) for k in keys}
+
+    print("\n=== Link Ranking Results (Test Set) ===")
+    for k in keys:
+        if k in avgs:
+            print(f"{k.upper()}: {avgs[k]:.4f}")
+    print(f"Valid rankings: {len(results)}/{len(tasks)}")
+
+    # save
+    out_path = Path(args.output_file)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w") as f:
+        json.dump(
+            {
+                "model_path": args.model_path,
+                "model_used": use_gnn,
+                "ranking_method": "GNN_inference" if use_gnn else "random_baseline",
+                "num_ranking_tasks": len(tasks),
+                "avg_metrics": {f"avg_{k}": v for k, v in avgs.items()},
+                "individual_evaluations": results,
+                "detailed_rankings_by_dataset": detailed_rankings
+            },
+            f,
+            indent=2,
+        )
+    print(f"Saved: {out_path}")
 
 
 if __name__ == "__main__":

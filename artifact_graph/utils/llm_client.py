@@ -65,18 +65,22 @@ def call_llm(
                 else:
                     raise ValueError("Invalid response from LLM API")
             except Exception as e:
-                print(f"❌ LLM ({agent_name}) call failed on attempt {attempt + 1}/{max_retries}: {e}")
+                print(
+                    f"❌ LLM ({agent_name}) call failed on attempt {attempt + 1}/{max_retries}: {e}"
+                )
                 if attempt + 1 == max_retries:
                     # Log the final exception for debugging purposes
                     import traceback
+
                     traceback.print_exc()
                     return {"success": False, "content": None, "error": str(e)}
                 print(f"Retrying in {retry_delay} seconds...")
                 time.sleep(retry_delay)
-    
+
     except Exception as e:
         print(f"❌ LLM ({agent_name}) setup failed: {e}")
         # Log the exception for debugging purposes
         import traceback
+
         traceback.print_exc()
         return {"success": False, "content": None, "error": str(e)}

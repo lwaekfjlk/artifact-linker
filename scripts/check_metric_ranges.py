@@ -27,39 +27,46 @@ METRIC_RANGES = {
     "wer": [0.0, 1.0],
 }
 
+
 def main():
-    edge_metadata_file = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("output/artifact_graph_data/edge_metadata.json")
-    
+    edge_metadata_file = (
+        Path(sys.argv[1])
+        if len(sys.argv) > 1
+        else Path("output/artifact_graph_data/edge_metadata.json")
+    )
+
     with open(edge_metadata_file) as f:
         edge_metadata = json.load(f)
-    
+
     total_edges = len(edge_metadata)
     total_metrics_checked = 0
     violations = []
-    
+
     for edge_key, edge_data in edge_metadata.items():
         if "metrics" not in edge_data:
             continue
-            
+
         for metric_name, metric_value in edge_data["metrics"].items():
             if metric_name not in METRIC_RANGES:
                 continue
-                
+
             total_metrics_checked += 1
             min_val, max_val = METRIC_RANGES[metric_name]
-            
+
             if not (min_val <= metric_value <= max_val):
-                violations.append({
-                    "edge": edge_key,
-                    "metric": metric_name,
-                    "value": metric_value,
-                    "expected_range": [min_val, max_val]
-                })
-    
+                violations.append(
+                    {
+                        "edge": edge_key,
+                        "metric": metric_name,
+                        "value": metric_value,
+                        "expected_range": [min_val, max_val],
+                    }
+                )
+
     print(f"Total edges: {total_edges}")
     print(f"Total metrics checked: {total_metrics_checked}")
     print(f"Violations found: {len(violations)}")
-    
+
     if violations:
         print("\nViolations:")
         for v in violations[:10]:
@@ -68,6 +75,7 @@ def main():
             print(f"  ... and {len(violations) - 10} more")
     else:
         print("All metrics are within expected ranges!")
+
 
 if __name__ == "__main__":
     main()

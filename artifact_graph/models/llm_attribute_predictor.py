@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import networkx as nx
-from tqdm import tqdm
 
 from artifact_graph.utils.llm_client import call_llm
 from artifact_graph.utils.llm_response_parser import parse_llm_response_to_json
@@ -39,48 +38,46 @@ class LLMAttributePredictor:
                 model_neighbors = []
                 for neighbor_id in G.neighbors(model_id):
                     edge_key = tuple(sorted((model_id, neighbor_id)))
-                    if (
-                        neighbor_id != dataset_id
-                        and G.nodes[neighbor_id].get("type") == "dataset"
-                    ):
+                    if neighbor_id != dataset_id and G.nodes[neighbor_id].get("type") == "dataset":
                         neighbor_name = node_metadata.get(neighbor_id, {}).get("name")
                         edge_attrs = G.edges[model_id, neighbor_id]
                         edge_meta = edge_metadata.get(edge_key, {})
-                        
+
                         all_metrics = {}
                         if metric_name and metric_name in edge_attrs:
                             all_metrics[metric_name] = edge_attrs[metric_name]
-                        
+
                         for metric_key, metric_value in edge_attrs.items():
                             if isinstance(metric_value, (int, float)) and metric_key != metric_name:
                                 all_metrics[metric_key] = metric_value
-                        
+
                         if all_metrics:
                             neighbor_info = node_metadata.get(neighbor_id, {}).get("info", "")
-                            model_neighbors.append((neighbor_name, all_metrics, edge_meta, neighbor_info))
+                            model_neighbors.append(
+                                (neighbor_name, all_metrics, edge_meta, neighbor_info)
+                            )
 
                 dataset_neighbors = []
                 for neighbor_id in G.neighbors(dataset_id):
                     edge_key = tuple(sorted((neighbor_id, dataset_id)))
-                    if (
-                        neighbor_id != model_id
-                        and G.nodes[neighbor_id].get("type") == "model"
-                    ):
+                    if neighbor_id != model_id and G.nodes[neighbor_id].get("type") == "model":
                         neighbor_name = node_metadata.get(neighbor_id, {}).get("name")
                         edge_attrs = G.edges[neighbor_id, dataset_id]
                         edge_meta = edge_metadata.get(edge_key, {})
-                        
+
                         all_metrics = {}
                         if metric_name and metric_name in edge_attrs:
                             all_metrics[metric_name] = edge_attrs[metric_name]
-                        
+
                         for metric_key, metric_value in edge_attrs.items():
                             if isinstance(metric_value, (int, float)) and metric_key != metric_name:
                                 all_metrics[metric_key] = metric_value
-                        
+
                         if all_metrics:
                             neighbor_info = node_metadata.get(neighbor_id, {}).get("info", "")
-                            dataset_neighbors.append((neighbor_name, all_metrics, edge_meta, neighbor_info))
+                            dataset_neighbors.append(
+                                (neighbor_name, all_metrics, edge_meta, neighbor_info)
+                            )
 
             prompt = self._build_prompt(
                 model_name=model_name,
@@ -93,9 +90,7 @@ class LLMAttributePredictor:
             )
 
             messages = [{"role": "user", "content": prompt}]
-            response = call_llm(
-                messages, model=self.model_name, agent_name="attribute_predictor"
-            )
+            response = call_llm(messages, model=self.model_name, agent_name="attribute_predictor")
 
             if not response["success"]:
                 print(
@@ -124,7 +119,7 @@ class LLMAttributePredictor:
         prediction_instruction = f"Please predict the {metric_str} that {model_name} would achieve on {dataset_name}. Provide your answer as a JSON object with two keys: 'prediction' (a float between 0 and 1) and 'reason' (a brief explanation of your reasoning)."
 
         prompt = f"Given a machine learning model named '{model_name}' and a dataset named '{dataset_name}'."
-        
+
         if self.use_info:
             if model_info:
                 prompt += f"\n\nMore information about this model: {model_info}"
@@ -138,11 +133,11 @@ class LLMAttributePredictor:
                     metrics_strs = []
                     if metric_name in all_metrics:
                         metrics_strs.append(f"{metric_name}: {all_metrics[metric_name]:.3f}")
-                    
+
                     for metric_key, metric_value in all_metrics.items():
                         if metric_key != metric_name:
                             metrics_strs.append(f"{metric_key}: {metric_value:.3f}")
-                    
+
                     metrics_display = ", ".join(metrics_strs)
                     if self.use_info and ds_info:
                         prompt += f"- {ds}: {metrics_display} (info: {ds_info})\n"
@@ -150,18 +145,18 @@ class LLMAttributePredictor:
                         prompt += f"- {ds}: {metrics_display}\n"
             else:
                 prompt += "- (no other datasets)\n"
-                
+
             prompt += f"{dataset_name}'s performance with other models:\n"
             if dataset_neighbors:
                 for mdl, all_metrics, meta, mdl_info in dataset_neighbors:
                     metrics_strs = []
                     if metric_name in all_metrics:
                         metrics_strs.append(f"{metric_name}: {all_metrics[metric_name]:.3f}")
-                    
+
                     for metric_key, metric_value in all_metrics.items():
                         if metric_key != metric_name:
                             metrics_strs.append(f"{metric_key}: {metric_value:.3f}")
-                    
+
                     metrics_display = ", ".join(metrics_strs)
                     if self.use_info and mdl_info:
                         prompt += f"- {mdl}: {metrics_display} (info: {mdl_info})\n"
@@ -171,6 +166,7 @@ class LLMAttributePredictor:
                 prompt += "- (no other models)\n"
 
         prompt += f"\n{prediction_instruction}"
+        breakpoint()
         return prompt
 
     def _parse_llm_answer(self, answer, model_name, dataset_name):

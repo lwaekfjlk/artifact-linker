@@ -1,194 +1,136 @@
 #!/usr/bin/env python3
-"""
-GNN链接预测器 - 重构版本
-
-使用统一的GNN架构进行链接预测，与现有基线模型接口兼容。
-"""
-
-from __future__ import annotations
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch_geometric.nn import GCNConv, GATConv, SAGEConv, GeneralConv
-from torch_geometric.data import Data
-from typing import Dict, List, Optional, Tuple, Any
-import networkx as nx
-import numpy as np
-
-try:
-    from .gnn_unified_models import GNNUnifiedModel
-except ImportError:
-    # 如果统一模型不可用，提供一个简单的备选实现
-    print("Warning: GNNUnifiedModel not available, using simple implementation")
-    
-    class SimpleGNNModel(nn.Module):
-        def __init__(self, in_feats, hidden_feats):
-            super().__init__()
-            self.conv1 = GeneralConv(in_feats, hidden_feats)
-            self.conv2 = GeneralConv(hidden_feats, hidden_feats)
-            self.predictor = nn.Sequential(
-                nn.Linear(hidden_feats * 2, hidden_feats),
-                nn.ReLU(),
-                nn.Linear(hidden_feats, 1),
-                nn.Sigmoid()
-            )
-        
-        def forward(self, x, edge_index, task, prediction_edge_index):
-            x = F.relu(self.conv1(x, edge_index))
-            x = self.conv2(x, edge_index)
-            
-            src = x[prediction_edge_index[0]]
-            dst = x[prediction_edge_index[1]]
-            edge_feat = torch.cat([src, dst], dim=-1)
-            return self.predictor(edge_feat).squeeze(-1)
-    
-    GNNUnifiedModel = SimpleGNNModel
+from torch_geometric.nn import GATv2Conv, GCNConv, GraphNorm, JumpingKnowledge
+from torch_geometric.utils import dropout_adj, add_self_loops
 
 
-class GNNLinkPredictor:
-    """
-    GNN链接预测器
-    
-    预测模型-数据集之间是否存在连接的概率
-    """
-    
-    def __init__(self, 
-                 model_path: Optional[str] = None,
-                 hidden_feats: int = 256,
-                 device: Optional[torch.device] = None):
-        """
-        初始化GNN链接预测器
-        """
-        self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.hidden_feats = hidden_feats
-        self.model = None
-        self.model_path = model_path
-        self.is_initialized = False
-    
-    def _initialize_model(self, in_feats: int):
-        """初始化模型"""
-        if self.model is None:
-            self.model = GNNUnifiedModel(in_feats=in_feats, hidden_feats=self.hidden_feats).to(self.device)
-            self.is_initialized = True
-    
-    def _convert_nx_to_pyg(self, G: nx.Graph, node_metadata: dict) -> Data:
-        """将NetworkX图转换为PyTorch Geometric格式"""
-        node_ids = list(G.nodes())
-        node_to_idx = {node_id: idx for idx, node_id in enumerate(node_ids)}
-        
-        # 创建简单节点特征
-        node_features = []
-        for node_id in node_ids:
-            node_data = G.nodes[node_id]
-            node_type = node_data.get('type', 'unknown')
-            downloads = node_data.get('downloads', 0)
-            degree = float(G.degree(node_id))
-            
-            if node_type == 'model':
-                feature = [1.0, 0.0, min(downloads / 100000.0, 1.0), degree]
-            elif node_type == 'dataset':
-                feature = [0.0, 1.0, min(downloads / 10000.0, 1.0), degree]
-            else:
-                feature = [0.0, 0.0, 0.0, degree]
-            
-            node_features.append(feature)
-        
-        x = torch.tensor(node_features, dtype=torch.float)
-        
-        # 创建边索引
-        edge_list = []
-        for u, v in G.edges():
-            u_idx = node_to_idx[u]
-            v_idx = node_to_idx[v]
-            edge_list.append([u_idx, v_idx])
-            edge_list.append([v_idx, u_idx])
-        
-        edge_index = torch.tensor(edge_list, dtype=torch.long).t() if edge_list else torch.empty((2, 0), dtype=torch.long)
-        
-        data = Data(x=x, edge_index=edge_index)
-        data.node_to_idx = node_to_idx
-        data.idx_to_node = {idx: node_id for node_id, idx in node_to_idx.items()}
-        
-        return data
-    
-    def predict(self,
-                model_id: int,
-                dataset_id: int,
-                G: nx.Graph,
-                node_metadata: dict) -> Optional[Dict[str, Any]]:
-        """预测单个模型-数据集对的连接概率"""
-        try:
-            if model_id not in G.nodes or dataset_id not in G.nodes:
-                return {
-                    "prediction": False,
-                    "reason": f"Model {model_id} or dataset {dataset_id} not found in graph",
-                    "confidence": 0.0
-                }
-            
-            data = self._convert_nx_to_pyg(G, node_metadata)
-            
-            if not self.is_initialized:
-                self._initialize_model(data.x.size(1))
-            
-            model_idx = data.node_to_idx[model_id]
-            dataset_idx = data.node_to_idx[dataset_id]
-            prediction_edge = torch.tensor([[model_idx], [dataset_idx]], dtype=torch.long)
-            
-            self.model.eval()
-            with torch.no_grad():
-                data = data.to(self.device)
-                prediction_edge = prediction_edge.to(self.device)
-                
-                prob = self.model(data.x, data.edge_index, 
-                                task="link_prediction", 
-                                prediction_edge_index=prediction_edge)
-                
-                confidence = prob.item()
-                prediction = confidence > 0.5
-            
-            model_name = node_metadata.get(model_id, {}).get("name", f"Model_{model_id}")
-            dataset_name = node_metadata.get(dataset_id, {}).get("name", f"Dataset_{dataset_id}")
-            
-            return {
-                "prediction": prediction,
-                "reason": f"GNN predicted link probability {confidence:.4f} for {model_name} -> {dataset_name}",
-                "confidence": confidence
-            }
-            
-        except Exception as e:
-            print(f"Error in GNN link prediction: {e}")
-            return {
-                "prediction": False,
-                "reason": f"GNN prediction failed: {str(e)}",
-                "confidence": 0.0
-            }
-
-
-class GNNBinaryLinkPredictor(nn.Module):
-    """GNN二分类链接预测器（兼容性保持）"""
-    
-    def __init__(self, in_feats, hidden_feats):
+class EdgePredictor(nn.Module):
+    def __init__(self, dim, mode="bilinear", mlp_hidden=128, temperature=1.0, dropout=0.2):
         super().__init__()
-        self.encoder_conv_1 = GeneralConv(in_feats, hidden_feats)
-        self.encoder_conv_2 = GeneralConv(hidden_feats, hidden_feats)
-        self.bn1 = nn.BatchNorm1d(hidden_feats)
-        self.bn2 = nn.BatchNorm1d(hidden_feats)
+        self.mode, self.temperature = mode, temperature
+        if mode == "bilinear":
+            self.bilinear = nn.Bilinear(dim, dim, 1, bias=True)
+        elif mode == "mlp":
+            self.mlp = nn.Sequential(
+                nn.Linear(dim * 2, mlp_hidden),
+                nn.BatchNorm1d(mlp_hidden),
+                nn.PReLU(),
+                nn.Dropout(dropout),
+                nn.Linear(mlp_hidden, 1),
+            )
+        elif mode == "linear-cat":
+            self.lin = nn.Linear(dim * 2, 1)
 
-        self.edge_predictor = nn.Sequential(
-            nn.Linear(hidden_feats * 2, hidden_feats),
-            nn.ReLU(),
-            nn.Linear(hidden_feats, 1),
-            nn.Sigmoid(),
-        )
+    def forward(self, z, edge_index):
+        src, dst = z[edge_index[0]], z[edge_index[1]]
+        if self.mode == "dot":
+            return (src * dst).sum(-1) / self.temperature
+        if self.mode == "cosine":
+            return F.cosine_similarity(src, dst, dim=-1) / self.temperature
+        if self.mode == "bilinear":
+            return self.bilinear(src, dst).squeeze(-1)
+        if self.mode == "mlp":
+            return self.mlp(torch.cat([src, dst], dim=-1)).squeeze(-1)
+        if self.mode == "linear-cat":
+            return self.lin(torch.cat([src, dst], dim=-1)).squeeze(-1)
+        raise ValueError(self.mode)
 
-    def forward(self, x, edge_index):
-        x = F.relu(self.bn1(self.encoder_conv_1(x, edge_index)))
-        x = self.bn2(self.encoder_conv_2(x, edge_index))
-        return x
 
-    def predict_link_probability(self, x, edge_index_to_predict):
-        src_nodes = x[edge_index_to_predict[0]]
-        dst_nodes = x[edge_index_to_predict[1]]
-        edge_features = torch.cat([src_nodes, dst_nodes], dim=-1)
-        link_probability = self.edge_predictor(edge_features).squeeze(-1)
-        return link_probability
+class GNNLinkPredictor(nn.Module):
+    def __init__(
+        self,
+        in_channels,
+        hidden_channels=64,
+        num_layers=3,
+        heads=4,
+        dropout=0.2,
+        backbone="gatv2",          # "gatv2" | "gcn"
+        jk_mode="cat",             # "cat" | "max" | "last"
+        p_edge_dropout=0.0,
+        add_selfloop=True,
+        decoder="bilinear",        # "dot" | "cosine" | "bilinear" | "mlp" | "linear-cat"
+    ):
+        super().__init__()
+        assert num_layers >= 1
+        self.drop_edge = p_edge_dropout
+        self.add_selfloop = add_selfloop
+        self.jk_mode = jk_mode
+        self.feature_dropout = nn.Dropout(dropout)
+
+        self.convs, self.norms, self.acts = nn.ModuleList(), nn.ModuleList(), nn.ModuleList()
+        dims = []
+
+        if backbone == "gatv2":
+            out_each = hidden_channels * heads
+            self.convs.append(GATv2Conv(in_channels, hidden_channels, heads=heads, dropout=dropout, concat=True))
+            self.norms.append(GraphNorm(out_each)); self.acts.append(nn.PReLU()); dims.append(out_each)
+            for _ in range(num_layers - 2):
+                self.convs.append(GATv2Conv(out_each, hidden_channels, heads=heads, dropout=dropout, concat=True))
+                self.norms.append(GraphNorm(out_each)); self.acts.append(nn.PReLU()); dims.append(out_each)
+            if num_layers > 1:
+                self.convs.append(GATv2Conv(out_each, hidden_channels, heads=1, dropout=dropout, concat=True))
+                self.norms.append(GraphNorm(hidden_channels)); self.acts.append(nn.PReLU()); dims.append(hidden_channels)
+        elif backbone == "gcn":
+            self.convs.append(GCNConv(in_channels, hidden_channels, cached=False, normalize=True))
+            self.norms.append(GraphNorm(hidden_channels)); self.acts.append(nn.PReLU()); dims.append(hidden_channels)
+            for _ in range(num_layers - 1):
+                self.convs.append(GCNConv(hidden_channels, hidden_channels, cached=False, normalize=True))
+                self.norms.append(GraphNorm(hidden_channels)); self.acts.append(nn.PReLU()); dims.append(hidden_channels)
+        else:
+            raise ValueError(backbone)
+
+        if jk_mode in ("cat", "max"):
+            self.jk = JumpingKnowledge(mode=jk_mode)
+        else:
+            self.jk = None
+
+        if jk_mode == "cat":
+            self.proj = nn.Linear(sum(dims), hidden_channels)
+            final_dim = hidden_channels
+        elif jk_mode == "max":
+            self.proj = nn.Identity()
+            final_dim = max(dims)
+        else:  # "last"
+            self.proj = nn.Identity()
+            final_dim = dims[-1]
+
+        self.edge_predictor = EdgePredictor(final_dim, mode=decoder, dropout=dropout)
+
+    @torch.no_grad()
+    def _with_selfloops(self, edge_index, num_nodes):
+        if not self.add_selfloop:
+            return edge_index
+        out, _ = add_self_loops(edge_index, num_nodes=num_nodes)
+        return out
+
+    def encode(self, x, edge_index, num_nodes=None):
+        if self.training and self.drop_edge > 0:
+            edge_index, _ = dropout_adj(edge_index, p=self.drop_edge, force_undirected=False, training=True)
+        if num_nodes is not None:
+            edge_index = self._with_selfloops(edge_index, num_nodes)
+
+        xs, h = [], x
+        for conv, norm, act in zip(self.convs, self.norms, self.acts):
+            h_in = h
+            h = conv(h, edge_index)
+            h = norm(h)
+            h = act(h)
+            h = self.feature_dropout(h)
+            if h_in.shape[-1] == h.shape[-1]:
+                h = h + h_in
+            xs.append(h)
+
+        if self.jk is not None:
+            h = self.jk(xs)
+        else:
+            h = xs[-1]
+        return self.proj(h)
+
+    def decode(self, z, edge_index):
+        return self.edge_predictor(z, edge_index)
+
+    def forward(self, x, edge_index, prediction_edge_index=None, num_nodes=None):
+        z = self.encode(x, edge_index, num_nodes=num_nodes)
+        return self.decode(z, prediction_edge_index) if prediction_edge_index is not None else z

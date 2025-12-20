@@ -34,7 +34,7 @@ class BaselineLinkPredictor:
         elif mode == "adamic_adar":
             self.threshold = kwargs.get("threshold", 1.0)
         elif mode == "preferential_attachment":
-            self.threshold = kwargs.get("threshold", 10)
+            self.threshold = kwargs.get("threshold", 50)
         elif mode == "resource_allocation":
             self.threshold = kwargs.get("threshold", 0.1)
         elif mode == "katz":

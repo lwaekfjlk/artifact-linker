@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import networkx as nx
-from tqdm import tqdm
 
 from artifact_graph.utils.llm_client import call_llm
 from artifact_graph.utils.llm_response_parser import parse_llm_response_to_json
@@ -61,12 +60,8 @@ class LLMLinkPredictor:
                             node_metadata.get(neighbor_id, {}).get("info")
                         )
                     if node_metadata.get(neighbor_id, {}).get("type") == "model":
-                        model_neighbor_names.append(
-                            node_metadata.get(neighbor_id, {}).get("name")
-                        )
-                        model_neighbor_infos.append(
-                            node_metadata.get(neighbor_id, {}).get("info")
-                        )
+                        model_neighbor_names.append(node_metadata.get(neighbor_id, {}).get("name"))
+                        model_neighbor_infos.append(node_metadata.get(neighbor_id, {}).get("info"))
 
             prompt = self._build_prompt(
                 model_name=model_name,
@@ -79,6 +74,7 @@ class LLMLinkPredictor:
                 dataset_neighbor_infos=dataset_neighbor_infos,
             )
 
+            breakpoint()
             messages = [{"role": "user", "content": prompt}]
             response = call_llm(messages, model=self.model_name, agent_name="link_predictor")
 
@@ -127,6 +123,7 @@ class LLMLinkPredictor:
                 prompt += f"- {ds}: {info}\n"
 
         prompt += f"\n\n\n{prediction_instruction}"
+        breakpoint()
         return prompt
 
     def _parse_llm_answer(self, answer, model_name, dataset_name):

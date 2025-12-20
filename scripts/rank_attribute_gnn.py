@@ -1,310 +1,473 @@
 #!/usr/bin/env python3
-"""
-使用GNN进行属性排名
-
-运行GNN属性排名并评估排名质量。
-"""
-
 import sys
 import json
+import random
 import argparse
 from pathlib import Path
-from typing import Dict, List, Any, Set, Tuple
-import random
+from types import SimpleNamespace
 
-# 添加项目根目录到路径
+import torch
+import numpy as np
+
 sys.path.append(str(Path(__file__).parent.parent))
 
-from artifact_graph.models import GNNAttributeRanker, GNN_AVAILABLE
+from artifact_graph.utils.evaluation_utils import (
+    calculate_ndcg_standard, 
+    calculate_ranking_correlation,
+    calculate_map_continuous,
+    calculate_recall_at_k,
+    calculate_precision_at_k
+)
 from artifact_graph.utils.graph_builder import load_nx_graph
-from artifact_graph.utils.evaluation_utils import calculate_ndcg, calculate_map
+from artifact_graph.models.gnn_link_predictor import GNNLinkPredictor
 
 
-def prepare_attribute_ranking_data(G, edge_metadata: dict, metric_name: str = "accuracy", 
-                                 seed: int = 42, max_datasets: int = 20) -> List[Dict[str, Any]]:
-    """
-    准备属性排名测试数据
-    """
-    random.seed(seed)
+def load_model_and_data(model_path: str, data_dir: str):
+    """Load trained attribute prediction model and graph data"""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     
-    # 收集有指定指标的数据集
-    dataset_models_map = {}
+    # Load model
+    ckpt = torch.load(model_path, map_location=device)
+    if "model_state_dict" not in ckpt:
+        raise ValueError("Invalid model file: missing model_state_dict")
+    if "model_config" not in ckpt:
+        raise ValueError("Invalid model file: missing model_config")
     
-    for (u, v), edge_data in edge_metadata.items():
-        if "metrics" not in edge_data or metric_name not in edge_data["metrics"]:
+    cfg = ckpt["model_config"]
+    
+    model = GNNLinkPredictor(**cfg).to(device)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.eval()
+    
+    # Load graph data
+    droot = Path(data_dir)
+    emb_path = droot / "node_embeddings.npy"
+    edges_path = droot.parent / "artifact_graph_splits" / "train_split" / "edges.npz"
+    if not edges_path.exists():
+        edges_path = droot / "edges.npz"
+    
+    # Load embeddings robustly
+    arr = np.load(emb_path, allow_pickle=False)
+    if hasattr(arr, 'dtype') and hasattr(arr.dtype, 'names') and 'embedding' in arr.dtype.names:
+        x = torch.from_numpy(arr['embedding']).float().to(device)
+    else:
+        x = torch.from_numpy(arr).float().to(device)
+
+    # TODO: random embedding ablation
+    x = torch.randn(x.size(0), x.size(1))
+    
+    # Load edges
+    edge_index = torch.from_numpy(np.load(edges_path)["edges"]).long().to(device)
+    
+    data = SimpleNamespace(x=x, edge_index=edge_index)
+    print(f"[model] loaded: {cfg}")
+    print(f"[data] nodes={x.shape[0]}, edges={edge_index.shape[1]}, feat_dim={x.shape[1]}")
+    
+    return model, data, device
+
+
+@torch.no_grad()
+def predict_scores(model, data, device, dataset_id: int, model_ids: list) -> dict:
+    """Predict attribute scores for dataset-model pairs"""
+    if not model_ids:
+        return {}
+    
+    # Create edge pairs: (dataset_id, model_id)
+    pairs = torch.tensor([[dataset_id, mid] for mid in model_ids], dtype=torch.long, device=device).t()
+    
+    # Get predictions
+    z = model.encode(data.x, data.edge_index)
+    logits = model.decode(z, pairs)
+    scores = torch.sigmoid(logits).cpu().numpy().flatten()
+    
+    return {mid: float(score) for mid, score in zip(model_ids, scores)}
+
+
+def normalize_edge_metadata_keys(edge_metadata: dict) -> dict:
+    """Converts all string keys in edge_metadata (e.g., "u,v") to integer tuples (u, v)."""
+    normalized_meta = {}
+    for k, v in edge_metadata.items():
+        try:
+            # Handle keys like "2,1444" or "(2, 1444)"
+            parts = str(k).replace('(', '').replace(')', '').replace('[', '').replace(']', '').split(',')
+            if len(parts) == 2:
+                u, v_int = int(parts[0]), int(parts[1])
+                normalized_meta[(u, v_int)] = v
+            else:
+                # Keep original key if parsing fails
+                normalized_meta[k] = v
+        except (ValueError, TypeError):
+            # Keep original key if conversion fails
+            normalized_meta[k] = v
+    return normalized_meta
+
+def prepare_ranking_tasks(G, edge_metadata: dict, test_pos_edges: np.ndarray, max_datasets: int = 100, max_ranking_candidates: int = 20):
+    """Create ranking tasks from test set edges, ensuring all models use the same metric for each dataset"""
+    dataset_models_by_metric = {}
+    
+    # Group test set dataset-model pairs by metric type
+    for i in range(test_pos_edges.shape[1]):
+        u, v = int(test_pos_edges[0, i]), int(test_pos_edges[1, i])
+        
+        # Use tuple keys for lookup
+        edge_data = edge_metadata.get((u, v), edge_metadata.get((v, u)))
+        
+        if not edge_data or "metrics" not in edge_data:
             continue
+            
+        u_type = G.nodes.get(u, {}).get("type")
+        v_type = G.nodes.get(v, {}).get("type")
         
-        # 确定哪个是模型，哪个是数据集
-        u_type = G.nodes[u].get("type") if u in G.nodes else None
-        v_type = G.nodes[v].get("type") if v in G.nodes else None
-        
-        if u_type == "model" and v_type == "dataset":
-            model_id, dataset_id = u, v
-        elif u_type == "dataset" and v_type == "model":
-            model_id, dataset_id = v, u
+        if u_type == "dataset" and v_type == "model":
+            dataset_id, model_id = u, v
+        elif u_type == "model" and v_type == "dataset":
+            dataset_id, model_id = v, u
         else:
             continue
+            
+        # Check all available metrics for this edge
+        available_metrics = edge_data["metrics"]
         
-        metric_value = float(edge_data["metrics"][metric_name])
-        
-        if dataset_id not in dataset_models_map:
-            dataset_models_map[dataset_id] = []
-        
-        dataset_models_map[dataset_id].append((model_id, metric_value))
+        for metric_name, metric_value in available_metrics.items():
+            try:
+                score = float(metric_value)
+                if score > 1.0:  # Convert percentage to [0,1]
+                    score /= 100.0
+                
+                # Group by dataset and metric
+                key = (dataset_id, metric_name)
+                if key not in dataset_models_by_metric:
+                    dataset_models_by_metric[key] = []
+                dataset_models_by_metric[key].append((model_id, score))
+            except (ValueError, TypeError):
+                # Skip invalid metric values
+                continue
+
+    # Select the best metric for each dataset (prioritize accuracy, then most models)
+    dataset_best_metric = {}
+    for (dataset_id, metric_name), models in dataset_models_by_metric.items():
+        if len(models) < 3:  # Restore threshold to 3 for meaningful ranking
+            continue
+            
+        if dataset_id not in dataset_best_metric:
+            dataset_best_metric[dataset_id] = (metric_name, models, len(models))
+        else:
+            current_metric, current_models, current_count = dataset_best_metric[dataset_id]
+            
+            # Prioritize accuracy, then count
+            if (metric_name == "accuracy" and current_metric != "accuracy") or \
+               (metric_name == current_metric and len(models) > current_count) or \
+               (current_metric != "accuracy" and metric_name != "accuracy" and len(models) > current_count):
+                dataset_best_metric[dataset_id] = (metric_name, models, len(models))
     
-    # 过滤有足够模型的数据集
-    valid_datasets = []
-    for dataset_id, models_metrics in dataset_models_map.items():
-        if len(models_metrics) >= 3:  # 至少需要3个模型来进行有意义的排名
-            valid_datasets.append(dataset_id)
-    
+    # Create tasks from best metrics
+    valid_datasets = list(dataset_best_metric.items())
     if len(valid_datasets) > max_datasets:
         valid_datasets = random.sample(valid_datasets, max_datasets)
     
-    ranking_tasks = []
+    tasks = []
+    for dataset_id, (metric_name, models, _) in valid_datasets:
+        # Ensure all models have unique IDs (remove duplicates)
+        unique_models = {}
+        for model_id, score in models:
+            if model_id not in unique_models:
+                unique_models[model_id] = score
+            else:
+                # Keep the higher score if duplicate
+                unique_models[model_id] = max(unique_models[model_id], score)
+        
+        models = list(unique_models.items())
+        
+        # Limit number of ranking candidates per dataset
+        if len(models) > max_ranking_candidates:
+            # Sample the top models + some random ones to keep diversity
+            models_sorted = sorted(models, key=lambda x: x[1], reverse=True)
+            top_models = models_sorted[:max_ranking_candidates//2]  # Keep top half
+            remaining = models_sorted[max_ranking_candidates//2:]
+            if remaining:
+                random_models = random.sample(remaining, min(max_ranking_candidates - len(top_models), len(remaining)))
+                models = top_models + random_models
+            else:
+                models = top_models
+        
+        # Sort by true score (ground truth ranking)
+        ground_truth = sorted(models, key=lambda x: x[1], reverse=True)
+        tasks.append({
+            "dataset_id": dataset_id,
+            "models": [mid for mid, _ in models],
+            "ground_truth_scores": {mid: score for mid, score in ground_truth},
+            "num_candidates": len(models),
+            "metric_used": metric_name  # Track which metric was used
+        })
     
-    for dataset_id in valid_datasets:
-        models_metrics = dataset_models_map[dataset_id]
-        
-        # 根据真实指标值确定相关性（高于中位数的被认为是相关的）
-        metric_values = [metric for _, metric in models_metrics]
-        median_value = sorted(metric_values)[len(metric_values) // 2]
-        
-        relevant_models = set()
-        for model_id, metric_value in models_metrics:
-            if metric_value >= median_value:
-                relevant_models.add(model_id)
-        
-        if relevant_models:  # 确保有相关模型
-            ranking_tasks.append({
-                "dataset_id": dataset_id,
-                "models_to_rank": models_metrics,
-                "relevant_models": relevant_models,
-                "median_value": median_value
+    return tasks
+
+
+def evaluate_ranking(predicted_scores: dict, ground_truth_scores: dict, dataset_id: int, metric_name: str):
+    """Evaluate ranking and return detailed results with all metrics"""
+    if not predicted_scores or not ground_truth_scores:
+        # Return zeros for all metrics
+        zero_metrics = {}
+        for k in [1, 3, 5]:
+            zero_metrics.update({
+                f"ndcg@{k}": 0.0,
+                f"map@{k}": 0.0,
+                f"hit@{k}": 0.0,
+                f"recall@{k}": 0.0
             })
+        zero_metrics.update({
+            "ndcg_full": 0.0,
+            "map_full": 0.0,
+            "kendall_tau": 0.0,
+            "spearman_rho": 0.0,
+            "pearson_r": 0.0,
+            "dataset_id": dataset_id,
+            "metric_used": metric_name,
+            "predicted_ranking": [],
+            "ground_truth_ranking": [],
+            "num_models": 0
+        })
+        return zero_metrics
     
-    return ranking_tasks
-
-
-def evaluate_attribute_ranking(ranked_model_ids: List[int], relevant_models: Set[int]) -> Dict[str, float]:
-    """
-    评估属性排名质量
-    """
-    if not relevant_models:
-        return {"ndcg@10": 0.0, "ndcg@20": 0.0, "map@10": 0.0, "map@20": 0.0}
+    # Create predicted ranking (sorted by predicted scores)
+    predicted_ranking = [(mid, score) for mid, score in predicted_scores.items()]
+    predicted_ranking.sort(key=lambda x: x[1], reverse=True)
     
-    ndcg_10 = calculate_ndcg(ranked_model_ids, relevant_models, k=10)
-    ndcg_20 = calculate_ndcg(ranked_model_ids, relevant_models, k=20)
-    map_10 = calculate_map(ranked_model_ids, relevant_models, k=10)
-    map_20 = calculate_map(ranked_model_ids, relevant_models, k=20)
+    # Create ground truth ranking (sorted by true scores)
+    ground_truth_ranking = [(mid, score) for mid, score in ground_truth_scores.items()]
+    ground_truth_ranking.sort(key=lambda x: x[1], reverse=True)
     
-    return {
-        "ndcg@10": ndcg_10,
-        "ndcg@20": ndcg_20,
-        "map@10": map_10,
-        "map@20": map_20
-    }
-
-
-def calculate_ranking_correlation(ranked_models: List[Dict], true_order: List[Tuple[int, float]]) -> float:
-    """
-    计算排名相关性（Spearman相关性）
-    """
     try:
-        from scipy.stats import spearmanr
+        metrics = {}
+        k_values = [1, 3, 5]
         
-        # 构建预测排名和真实排名的映射
-        predicted_ranks = {item["model_id"]: item["rank"] for item in ranked_models}
-        true_ranks = {model_id: rank for rank, (model_id, _) in enumerate(sorted(true_order, key=lambda x: x[1], reverse=True), 1)}
+        # Calculate NDCG@k and NDCG full
+        for k in k_values:
+            metrics[f"ndcg@{k}"] = calculate_ndcg_standard(predicted_ranking, ground_truth_scores, k=k)
+        metrics["ndcg_full"] = calculate_ndcg_standard(predicted_ranking, ground_truth_scores)
         
-        # 获取公共模型的排名
-        common_models = set(predicted_ranks.keys()) & set(true_ranks.keys())
-        if len(common_models) < 2:
-            return 0.0
+        # Calculate MAP@k and MAP full
+        for k in k_values:
+            metrics[f"map@{k}"] = calculate_map_continuous(predicted_ranking, ground_truth_scores, k=k)
+        metrics["map_full"] = calculate_map_continuous(predicted_ranking, ground_truth_scores)
         
-        predicted_ranking = [predicted_ranks[model_id] for model_id in common_models]
-        true_ranking = [true_ranks[model_id] for model_id in common_models]
+        # Calculate correlation metrics
+        corr_metrics = calculate_ranking_correlation(predicted_ranking, ground_truth_scores)
+        metrics["kendall_tau"] = corr_metrics.get("kendall_tau", 0.0)
+        metrics["spearman_rho"] = corr_metrics.get("spearman_rho", 0.0)
+        metrics["pearson_r"] = corr_metrics.get("pearson_r", 0.0)
         
-        correlation, _ = spearmanr(predicted_ranking, true_ranking)
-        return correlation if not np.isnan(correlation) else 0.0
-    
-    except ImportError:
-        # 如果没有scipy，使用简单的相关性计算
-        return 0.0
+        # Calculate Hit@k and Recall@k
+        # Define relevant items as top 50% by ground truth score
+        ground_truth_scores_list = [score for _, score in ground_truth_ranking]
+        median_score = sorted(ground_truth_scores_list)[len(ground_truth_scores_list) // 2]
+        relevant_items = {mid for mid, score in ground_truth_scores.items() if score >= median_score}
+        
+        # Get predicted ranking order (just the model IDs)
+        predicted_order = [mid for mid, _ in predicted_ranking]
+        
+        for k in k_values:
+            metrics[f"hit@{k}"] = 1.0 if any(mid in relevant_items for mid in predicted_order[:k]) else 0.0
+            metrics[f"recall@{k}"] = calculate_recall_at_k(predicted_order, relevant_items, k)
+        
+        # Add detailed ranking information
+        metrics.update({
+            "dataset_id": dataset_id,
+            "metric_used": metric_name,
+            "predicted_ranking": [
+                {
+                    "rank": i + 1,
+                    "model_id": mid,
+                    "predicted_score": float(score),
+                    "ground_truth_score": float(ground_truth_scores.get(mid, 0)),
+                    "metric_name": metric_name
+                } for i, (mid, score) in enumerate(predicted_ranking)
+            ],
+            "ground_truth_ranking": [
+                {
+                    "rank": i + 1,
+                    "model_id": mid,
+                    "ground_truth_score": float(score),
+                    "predicted_score": float(predicted_scores.get(mid, 0)),
+                    "metric_name": metric_name
+                } for i, (mid, score) in enumerate(ground_truth_ranking)
+            ],
+            "num_models": len(predicted_ranking)
+        })
+        
+        return metrics
+        
+    except Exception as e:
+        print(f"Evaluation failed for dataset {dataset_id}: {e}")
+        # Return zeros for all metrics with error info
+        zero_metrics = {}
+        for k in [1, 3, 5]:
+            zero_metrics.update({
+                f"ndcg@{k}": 0.0,
+                f"map@{k}": 0.0,
+                f"hit@{k}": 0.0,
+                f"recall@{k}": 0.0
+            })
+        zero_metrics.update({
+            "ndcg_full": 0.0,
+            "map_full": 0.0,
+            "kendall_tau": 0.0,
+            "spearman_rho": 0.0,
+            "pearson_r": 0.0,
+            "dataset_id": dataset_id,
+            "metric_used": metric_name,
+            "predicted_ranking": [],
+            "ground_truth_ranking": [],
+            "num_models": len(predicted_ranking) if 'predicted_ranking' in locals() and predicted_ranking else 0,
+            "error": str(e)
+        })
+        return zero_metrics
 
 
 def main():
-    parser = argparse.ArgumentParser(description="使用GNN进行属性排名")
-    parser.add_argument("--data_dir", type=str, default="scripts/output/artifact_graph_data",
-                       help="图数据目录")
-    parser.add_argument("--model_path", type=str,
-                       help="预训练GNN模型路径（可选）")
-    parser.add_argument("--metric_name", type=str, default="accuracy",
-                       help="要排名的指标名称")
-    parser.add_argument("--output_file", type=str, default="scripts/output/gnn_attribute_rankings.json",
-                       help="输出文件路径")
-    parser.add_argument("--max_datasets", type=int, default=20,
-                       help="最大测试数据集数量")
-    parser.add_argument("--seed", type=int, default=42, help="随机种子")
+    p = argparse.ArgumentParser(description="Simple GNN attribute ranking")
+    p.add_argument("--model_path", type=str, required=True, help="Trained model path")
+    p.add_argument("--data_dir", type=str, default="scripts/output/artifact_graph_data", help="Graph data dir")
+    p.add_argument("--split_dir", type=str, default="scripts/output/artifact_graph_splits", help="Directory with train/val/test splits")
+    p.add_argument("--max_datasets", type=int, default=10000000, help="Max datasets to test")
+    p.add_argument("--max_ranking_candidates", type=int, default=20, help="Max models to rank per dataset")
+    p.add_argument("--output_file", type=str, default="scripts/output/final_results/gnn_attribute_rankings.json", help="Output file")
+    args = p.parse_args()
     
-    args = parser.parse_args()
+    # Load graph and metadata
+    G, _, edge_metadata = load_nx_graph(args.data_dir)
+    print(f"Graph: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges")
     
-    if not GNN_AVAILABLE:
-        print("错误：GNN模型不可用。请确保安装了PyTorch Geometric。")
-        return
+    # Normalize metadata keys to ensure consistent lookup
+    edge_metadata = normalize_edge_metadata_keys(edge_metadata)
     
-    print(f"开始GNN属性排名（指标: {args.metric_name}）...")
+    # Load test set positive edges
+    test_pos_edges_path = Path(args.split_dir) / "test_split" / "pos_edges.npz"
+    if not test_pos_edges_path.exists():
+        raise FileNotFoundError(f"Test split positive edges not found at: {test_pos_edges_path}")
     
+    test_pos_edges = np.load(test_pos_edges_path)["edges"]
+    print(f"Loaded {test_pos_edges.shape[1]} positive edges from the test split.")
+    
+    # Prepare tasks exclusively from the test set
+    tasks = prepare_ranking_tasks(G, edge_metadata, test_pos_edges, args.max_datasets, args.max_ranking_candidates)
+    print(f"Ranking tasks created from test set: {len(tasks)}")
+    
+    # Try to load model
     try:
-        # 设置随机种子
-        random.seed(args.seed)
+        model, data, device = load_model_and_data(args.model_path, args.data_dir)
+        use_gnn = True
+        print("✅ Model loaded")
+    except Exception as e:
+        print(f"⚠️  Model loading failed: {e}")
+        print("🔄 Using random ranking")
+        use_gnn = False
+    
+    # Run tasks
+    results = []
+    for i, task in enumerate(tasks):
+        dataset_id = task['dataset_id']
+        num_models = task.get('num_candidates', len(task['models']))
+        metric_used = task.get('metric_used', 'unknown')
+        print(f"Task {i+1}/{len(tasks)}: dataset {dataset_id} (models: {num_models}, metric: {metric_used})")
         
-        # 加载图数据
-        print("加载图数据...")
-        G, node_metadata, edge_metadata = load_nx_graph(args.data_dir)
-        print(f"图包含 {G.number_of_nodes()} 个节点和 {G.number_of_edges()} 条边")
-        
-        # 准备排名任务
-        print(f"准备{args.metric_name}排名任务...")
-        ranking_tasks = prepare_attribute_ranking_data(
-            G, edge_metadata, metric_name=args.metric_name, 
-            seed=args.seed, max_datasets=args.max_datasets
-        )
-        
-        if not ranking_tasks:
-            print(f"警告：没有找到{args.metric_name}的排名任务")
-            return
-        
-        print(f"准备了 {len(ranking_tasks)} 个排名任务")
-        
-        # 初始化GNN排名器
-        print("初始化GNN模型...")
-        gnn_ranker = GNNAttributeRanker(model_path=args.model_path, seed=args.seed)
-        
-        # 进行排名
-        print("开始排名...")
-        all_rankings = []
-        all_evaluations = []
-        
-        for i, task in enumerate(ranking_tasks):
-            if i % 5 == 0:
-                print(f"已处理 {i}/{len(ranking_tasks)} 个排名任务")
-            
-            dataset_id = task["dataset_id"]
-            models_to_rank = task["models_to_rank"]
-            relevant_models = task["relevant_models"]
-            
-            # 使用GNN排名
-            result = gnn_ranker.rank(
-                dataset_id=dataset_id,
-                models_to_rank=models_to_rank,
-                G=G,
-                node_metadata=node_metadata,
-                edge_metadata=edge_metadata,
-                metric_name=args.metric_name
-            )
-            
-            if result and "ranked_models" in result:
-                ranked_models = result["ranked_models"]
-                ranked_model_ids = [item["model_id"] for item in ranked_models]
-                
-                # 评估排名质量
-                evaluation = evaluate_attribute_ranking(ranked_model_ids, relevant_models)
-                
-                # 计算排名相关性
-                try:
-                    correlation = calculate_ranking_correlation(ranked_models, models_to_rank)
-                except:
-                    correlation = 0.0
-                
-                evaluation["spearman_correlation"] = correlation
-                
-                # 获取数据集名称
-                dataset_name = node_metadata.get(dataset_id, {}).get("name", f"Dataset_{dataset_id}")
-                
-                ranking_result = {
-                    "dataset_id": dataset_id,
-                    "dataset_name": dataset_name,
-                    "metric_name": args.metric_name,
-                    "num_models": len(models_to_rank),
-                    "num_relevant": len(relevant_models),
-                    "median_value": task["median_value"],
-                    "ranked_models": ranked_models,
-                    "relevant_models": list(relevant_models),
-                    "true_order": sorted(models_to_rank, key=lambda x: x[1], reverse=True),
-                    "evaluation": evaluation,
-                    "reasoning": result.get("reasoning", "")
-                }
-                
-                all_rankings.append(ranking_result)
-                all_evaluations.append(evaluation)
-            else:
-                # 排名失败
-                evaluation = {
-                    "ndcg@10": 0.0, "ndcg@20": 0.0, "map@10": 0.0, "map@20": 0.0,
-                    "spearman_correlation": 0.0
-                }
-                
-                ranking_result = {
-                    "dataset_id": dataset_id,
-                    "dataset_name": node_metadata.get(dataset_id, {}).get("name", f"Dataset_{dataset_id}"),
-                    "metric_name": args.metric_name,
-                    "num_models": len(models_to_rank),
-                    "num_relevant": len(relevant_models),
-                    "median_value": task["median_value"],
-                    "ranked_models": [],
-                    "relevant_models": list(relevant_models),
-                    "true_order": sorted(models_to_rank, key=lambda x: x[1], reverse=True),
-                    "evaluation": evaluation,
-                    "reasoning": "Ranking failed"
-                }
-                
-                all_rankings.append(ranking_result)
-                all_evaluations.append(evaluation)
-        
-        # 计算平均评估指标
-        if all_evaluations:
-            avg_metrics = {}
-            for metric in ["ndcg@10", "ndcg@20", "map@10", "map@20", "spearman_correlation"]:
-                values = [eval_result[metric] for eval_result in all_evaluations if metric in eval_result]
-                avg_metrics[metric] = sum(values) / len(values) if values else 0.0
+        if use_gnn:
+            # Use GNN to predict scores
+            predicted_scores = predict_scores(model, data, device, dataset_id, task["models"])
         else:
-            avg_metrics = {
-                "ndcg@10": 0.0, "ndcg@20": 0.0, "map@10": 0.0, "map@20": 0.0,
-                "spearman_correlation": 0.0
-            }
+            # Random scores
+            predicted_scores = {mid: random.random() for mid in task["models"]}
         
-        # 准备结果
-        results = {
-            "model_type": "GNN Attribute Ranker",
-            "metric_name": args.metric_name,
-            "total_ranking_tasks": len(ranking_tasks),
-            "average_metrics": avg_metrics,
-            "model_path": args.model_path,
-            "rankings": all_rankings
-        }
+        # Evaluate with detailed ranking information
+        result = evaluate_ranking(predicted_scores, task["ground_truth_scores"], dataset_id, metric_used)
+        results.append(result)
         
-        # 保存结果
+        print(f"  NDCG@1: {result.get('ndcg@1', 0):.3f}, NDCG@3: {result.get('ndcg@3', 0):.3f}, NDCG@5: {result.get('ndcg@5', 0):.3f}")
+        print(f"  MAP@1: {result.get('map@1', 0):.3f}, MAP@3: {result.get('map@3', 0):.3f}, MAP@5: {result.get('map@5', 0):.3f}")
+        print(f"  Spearman: {result.get('spearman_rho', 0):.3f}, Kendall: {result.get('kendall_tau', 0):.3f}")
+        
+        # Show top-3 predicted vs ground truth
+        pred_ranking = result.get("predicted_ranking", [])
+        if pred_ranking:
+            pred_top3 = [f"M{r['model_id']}({r['predicted_score']:.2f})" for r in pred_ranking[:3]]
+            print(f"  Top-3 predicted: {pred_top3}")
+            gt_ranking = result.get("ground_truth_ranking", [])
+            gt_top3 = [f"M{r['model_id']}({r['ground_truth_score']:.2f})" for r in gt_ranking[:3]]
+            print(f"  Top-3 actual:    {gt_top3}")
+    
+    # Summary
+    if results:
+        # Calculate all average metrics
+        metric_names = [
+            "ndcg@1", "ndcg@3", "ndcg@5", "ndcg_full",
+            "map@1", "map@3", "map@5", "map_full", 
+            "hit@1", "hit@3", "hit@5",
+            "recall@1", "recall@3", "recall@5",
+            "kendall_tau", "spearman_rho", "pearson_r"
+        ]
+        
+        avg_metrics = {}
+        for metric in metric_names:
+            values = [r.get(metric, 0) for r in results if metric in r]
+            if values:
+                avg_metrics[f"avg_{metric}"] = float(np.mean(values))
+            else:
+                avg_metrics[f"avg_{metric}"] = 0.0
+        
+        print(f"\n=== Attribute Ranking Results (Test Set) ===")
+        print("NDCG Metrics:")
+        print(f"  NDCG@1: {avg_metrics.get('avg_ndcg@1', 0):.4f}")
+        print(f"  NDCG@3: {avg_metrics.get('avg_ndcg@3', 0):.4f}")
+        print(f"  NDCG@5: {avg_metrics.get('avg_ndcg@5', 0):.4f}")
+        print(f"  NDCG (full): {avg_metrics.get('avg_ndcg_full', 0):.4f}")
+        
+        print("MAP Metrics:")
+        print(f"  MAP@1: {avg_metrics.get('avg_map@1', 0):.4f}")
+        print(f"  MAP@3: {avg_metrics.get('avg_map@3', 0):.4f}")
+        print(f"  MAP@5: {avg_metrics.get('avg_map@5', 0):.4f}")
+        print(f"  MAP (full): {avg_metrics.get('avg_map_full', 0):.4f}")
+        
+        print("Hit@k and Recall@k:")
+        for k in [1, 3, 5]:
+            print(f"  Hit@{k}: {avg_metrics.get(f'avg_hit@{k}', 0):.4f}")
+            print(f"  Recall@{k}: {avg_metrics.get(f'avg_recall@{k}', 0):.4f}")
+        
+        print("Correlation Metrics:")
+        print(f"  Kendall's Tau: {avg_metrics.get('avg_kendall_tau', 0):.4f}")
+        print(f"  Spearman's Rho: {avg_metrics.get('avg_spearman_rho', 0):.4f}")
+        print(f"  Pearson R: {avg_metrics.get('avg_pearson_r', 0):.4f}")
+        
+        print(f"Valid rankings: {len(results)}/{len(tasks)}")
+        
+        # Show metric usage statistics
+        metric_usage = {}
+        for result in results:
+            metric = result.get("metric_used", "unknown")
+            metric_usage[metric] = metric_usage.get(metric, 0) + 1
+        
+        print("Metric usage:")
+        for metric, count in metric_usage.items():
+            print(f"  {metric}: {count} datasets")
+        
+        # Save
         output_path = Path(args.output_file)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         
-        with open(output_path, 'w') as f:
-            json.dump(results, f, indent=2)
+        with output_path.open("w") as f:
+            json.dump({
+                "model_path": args.model_path,
+                "model_used": use_gnn,
+                "num_tasks": len(tasks),
+                "max_datasets": args.max_datasets,
+                "max_ranking_candidates": args.max_ranking_candidates,
+                "metric_usage": metric_usage,  # Add metric usage statistics
+                **avg_metrics,  # Include all average metrics
+                "results": results,
+            }, f, indent=2)
         
-        print(f"\n=== GNN属性排名结果 ===")
-        print(f"排名指标: {args.metric_name}")
-        print(f"总排名任务数: {len(ranking_tasks)}")
-        print(f"平均 NDCG@10: {avg_metrics['ndcg@10']:.4f}")
-        print(f"平均 NDCG@20: {avg_metrics['ndcg@20']:.4f}")
-        print(f"平均 MAP@10: {avg_metrics['map@10']:.4f}")
-        print(f"平均 MAP@20: {avg_metrics['map@20']:.4f}")
-        print(f"平均 Spearman 相关性: {avg_metrics['spearman_correlation']:.4f}")
-        print(f"结果已保存到: {output_path}")
-        
-    except Exception as e:
-        print(f"排名过程中出现错误: {e}")
-        import traceback
-        traceback.print_exc()
+        print(f"Saved: {output_path}")
+    else:
+        print("No results.")
 
 
 if __name__ == "__main__":

@@ -2,20 +2,21 @@
 from __future__ import annotations
 
 import argparse
-import json
-from pathlib import Path
-from typing import Dict, List
-from tqdm import tqdm
 import concurrent.futures
+import json
 from functools import partial
+from pathlib import Path
+from typing import Dict
+
+from tqdm import tqdm
 
 from artifact_graph.models.llm_link_predictor import LLMLinkPredictor
+from artifact_graph.utils.evaluation_utils import evaluate_binary_classification
 from artifact_graph.utils.graph_builder import load_nx_graph
 from artifact_graph.utils.graph_utils import (
     create_safe_filename,
     prepare_link_predictor_dataset,
 )
-from artifact_graph.utils.evaluation_utils import evaluate_binary_classification
 
 
 def predict_single_link(
@@ -24,7 +25,7 @@ def predict_single_link(
     true_label: int,
     link_predictor: LLMLinkPredictor,
     G,
-    node_metadata: Dict
+    node_metadata: Dict,
 ) -> Dict:
     """Predict a single link and return the result."""
     obj = link_predictor.predict(
@@ -33,7 +34,7 @@ def predict_single_link(
         G=G,
         node_metadata=node_metadata,
     )
-    
+
     row = {
         "model_id": model_id,
         "dataset_id": dataset_id,
@@ -44,15 +45,17 @@ def predict_single_link(
         "reason": "",
         "status": "Failed",
     }
-    
+
     if obj and (obj.get("prediction") is not None):
         pred_label = 1 if bool(obj["prediction"]) else 0
-        row.update({
-            "predicted_label": pred_label,
-            "reason": obj.get("reason", ""),
-            "status": "Success",
-        })
-    
+        row.update(
+            {
+                "predicted_label": pred_label,
+                "reason": obj.get("reason", ""),
+                "status": "Success",
+            }
+        )
+
     return row
 
 
@@ -64,13 +67,25 @@ def run(
     seed: int,
     max_pairs: int,
     max_workers: int = 4,
+    use_gnn_data: bool = False,
 ):
     safe_model_name = create_safe_filename(model_name)
-    output_file = Path(f"output/final_results/llm_link_predictions_{hops}hop_{safe_model_name}.json")
+    output_file = Path(
+        f"output/final_results/llm_link_predictions_{hops}hop_{safe_model_name}{'_gnn' if use_gnn_data else ''}.json"
+    )
 
     G, node_metadata, _ = load_nx_graph(graph_data_dir=str(graph_data_dir))
 
     edges, labels = prepare_link_predictor_dataset(G, seed=seed, max_pairs=max_pairs)
+
+    if use_gnn_data:
+        # for the same with GNN link prediction
+        with open("output/final_results/gnn_link_predictions.json", "r") as f:
+            gnn_link_predictions = json.load(f)
+        edges = gnn_link_predictions["test_predictions"]["edges"]
+        labels = [edge["ground_truth"] for edge in edges]
+        edges = [(edge["v_id"], edge["u_id"]) for edge in edges]
+        # end for GNN
 
     print(f"Total pairs to predict: {len(edges)} (hops={hops}, use_info={use_info})")
     print(f"Using {max_workers} parallel workers for predictions")
@@ -79,39 +94,42 @@ def run(
 
     # Create prediction function with fixed parameters
     predict_func = partial(
-        predict_single_link,
-        link_predictor=link_predictor,
-        G=G,
-        node_metadata=node_metadata
+        predict_single_link, link_predictor=link_predictor, G=G, node_metadata=node_metadata
     )
 
     out_rows = []
     y_true, y_pred = [], []
-    
+
     # Prepare tasks for parallel processing
     tasks = [(model_id, dataset_id, label) for (model_id, dataset_id), label in zip(edges, labels)]
-    
+
     # Process predictions in parallel
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         # Submit all tasks
         future_to_task = {
-            executor.submit(predict_func, model_id, dataset_id, label): (model_id, dataset_id, label)
+            executor.submit(predict_func, model_id, dataset_id, label): (
+                model_id,
+                dataset_id,
+                label,
+            )
             for model_id, dataset_id, label in tasks
         }
-        
+
         # Process results as they complete
-        for future in tqdm(concurrent.futures.as_completed(future_to_task), 
-                          total=len(tasks), 
-                          desc="Predicting links"):
+        for future in tqdm(
+            concurrent.futures.as_completed(future_to_task),
+            total=len(tasks),
+            desc="Predicting links",
+        ):
             try:
                 row = future.result()
                 out_rows.append(row)
-                
+
                 # Collect successful predictions for evaluation
                 if row["status"] == "Success" and row["predicted_label"] is not None:
                     y_true.append(row["true_label"])
                     y_pred.append(row["predicted_label"])
-                    
+
             except Exception as e:
                 model_id, dataset_id, label = future_to_task[future]
                 print(f"Error predicting link ({model_id}, {dataset_id}): {e}")
@@ -143,15 +161,15 @@ def run(
             return {k: convert_numpy_types(v) for k, v in obj.items()}
         elif isinstance(obj, list):
             return [convert_numpy_types(v) for v in obj]
-        elif hasattr(obj, 'item'):  # numpy scalar
+        elif hasattr(obj, "item"):  # numpy scalar
             return obj.item()
-        elif hasattr(obj, 'tolist'):  # numpy array
+        elif hasattr(obj, "tolist"):  # numpy array
             return obj.tolist()
         else:
             return obj
-    
+
     serializable_rows = convert_numpy_types(out_rows)
-    
+
     output_file.parent.mkdir(parents=True, exist_ok=True)
     with output_file.open("w") as f:
         json.dump(serializable_rows, f, indent=2)
@@ -167,19 +185,27 @@ def parse_args():
         default="openai/gpt-4o",
     )
     p.add_argument(
-        "--hops", type=int, choices=[0, 1, 2], default=1, help="Number of hops for neighborhood context"
+        "--hops",
+        type=int,
+        choices=[0, 1, 2],
+        default=1,
+        help="Number of hops for neighborhood context",
     )
     p.add_argument(
-        "--no-info", action="store_false", dest="use_info", help="Disable using model/dataset info in the prompt"
+        "--no-info",
+        action="store_false",
+        dest="use_info",
+        help="Disable using model/dataset info in the prompt",
     )
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--max-pairs", type=int, default=5000)
     p.add_argument(
-        "--max-workers", 
-        type=int, 
-        default=4, 
-        help="Maximum number of parallel workers for LLM calls (default: 4)"
+        "--max-workers",
+        type=int,
+        default=4,
+        help="Maximum number of parallel workers for LLM calls (default: 4)",
     )
+    p.add_argument("--use-gnn-data", action="store_true", help="Use GNN link predictions data")
     return p.parse_args()
 
 
@@ -193,4 +219,5 @@ if __name__ == "__main__":
         seed=a.seed,
         max_pairs=a.max_pairs,
         max_workers=a.max_workers,
+        use_gnn_data=a.use_gnn_data,
     )

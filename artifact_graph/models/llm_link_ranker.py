@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import random
 from typing import Dict, List, Tuple
 
 import networkx as nx
-from tqdm import tqdm
 
 from artifact_graph.utils.llm_client import call_llm
 from artifact_graph.utils.llm_response_parser import parse_llm_response_to_json
@@ -30,14 +28,14 @@ class LLMLinkRanker:
     ):
         """
         Rank models for a single dataset.
-        
+
         Args:
             dataset_id: The dataset ID to rank models for.
             positive_models: List of positive model IDs.
             negative_candidates: List of negative candidate model IDs.
             G: NetworkX graph with integer node IDs.
             node_metadata: Dictionary with node metadata.
-            
+
         Returns:
             Ranking result for this dataset.
         """
@@ -47,13 +45,13 @@ class LLMLinkRanker:
 
             # Combine positive and negative models
             all_models_to_rank = positive_models + negative_candidates
-            
+
             # Get model names, info, and neighbors
             model_info = {}
             for model_id in all_models_to_rank:
                 model_name = node_metadata.get(model_id, {}).get("name")
                 info = node_metadata.get(model_id, {}).get("info")
-                
+
                 # Get model neighbors if hop_number > 0
                 dataset_neighbors = []
                 if self.hop_number > 0 and G:
@@ -66,7 +64,7 @@ class LLMLinkRanker:
                             neighbor_name = node_metadata.get(neighbor_id, {}).get("name")
                             neighbor_info = node_metadata.get(neighbor_id, {}).get("info")
                             dataset_neighbors.append((neighbor_name, neighbor_info))
-                
+
                 model_info[model_id] = (model_name, info, dataset_neighbors)
 
             # Get dataset's connected models (excluding models we're ranking) for context
@@ -83,6 +81,7 @@ class LLMLinkRanker:
 
             # Shuffle to avoid bias
             import random
+
             random.shuffle(all_models_to_rank)
 
             prompt = self._build_ranking_prompt(
@@ -103,17 +102,21 @@ class LLMLinkRanker:
                 ranking_result = None
             else:
                 answer = response["content"].strip()
-                ranking_result = self._parse_ranking_answer(answer, dataset_name, all_models_to_rank, model_info)
+                ranking_result = self._parse_ranking_answer(
+                    answer, dataset_name, all_models_to_rank, model_info
+                )
 
             # Add metadata
             if ranking_result:
-                ranking_result.update({
-                    "dataset_id": dataset_id,
-                    "dataset_name": dataset_name,
-                    "positive_models": positive_models,
-                    "negative_candidates": negative_candidates,
-                    "total_models_ranked": len(all_models_to_rank),
-                })
+                ranking_result.update(
+                    {
+                        "dataset_id": dataset_id,
+                        "dataset_name": dataset_name,
+                        "positive_models": positive_models,
+                        "negative_candidates": negative_candidates,
+                        "total_models_ranked": len(all_models_to_rank),
+                    }
+                )
 
             return ranking_result
 
@@ -130,7 +133,7 @@ class LLMLinkRanker:
         dataset_model_neighbors: List[Tuple[str, str]],
     ):
         prompt = f"Given a dataset named '{dataset_name}'"
-        
+
         if self.use_info and dataset_info:
             prompt += f"\n\nMore information about this dataset: {dataset_info}"
 
@@ -150,7 +153,7 @@ class LLMLinkRanker:
             prompt += f"\n\n{i}. {model_name}"
             if self.use_info and info:
                 prompt += f" - {info}"
-            
+
             # Add model's dataset history if available
             if self.hop_number > 0 and dataset_neighbors:
                 prompt += f"\n {model_name} was also evaluated on:"
@@ -160,7 +163,7 @@ class LLMLinkRanker:
                         prompt += f": {ds_info}"
                 if len(dataset_neighbors) > 5:
                     prompt += f"\n     * and {len(dataset_neighbors) - 5} others"
-            
+
             prompt += "\n"
 
         prompt += "\nProvide your answer as a JSON object with the following structure:"
@@ -173,7 +176,13 @@ class LLMLinkRanker:
         The 'ranked_models' list should contain all model names in order from most to least likely to be evaluated on the dataset."""
         return prompt
 
-    def _parse_ranking_answer(self, answer: str, dataset_name: str, original_model_ids: List[int], model_info: Dict[int, Tuple[str, str, List[Tuple[str, str]]]]):
+    def _parse_ranking_answer(
+        self,
+        answer: str,
+        dataset_name: str,
+        original_model_ids: List[int],
+        model_info: Dict[int, Tuple[str, str, List[Tuple[str, str]]]],
+    ):
         result_json = parse_llm_response_to_json(answer)
         if not result_json:
             print(
@@ -206,12 +215,16 @@ class LLMLinkRanker:
                 ranked_model_names = valid_ranked + missing
 
             # Convert back to IDs
-            ranked_model_ids = [name_to_id.get(name) for name in ranked_model_names if name_to_id.get(name) is not None]
+            ranked_model_ids = [
+                name_to_id.get(name)
+                for name in ranked_model_names
+                if name_to_id.get(name) is not None
+            ]
 
             return {
                 "ranked_model_ids": ranked_model_ids,
                 "ranked_model_names": ranked_model_names,
-                "reasoning": reasoning
+                "reasoning": reasoning,
             }
 
         except (ValueError, TypeError) as e:
