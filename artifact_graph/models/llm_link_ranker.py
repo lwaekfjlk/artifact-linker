@@ -18,6 +18,7 @@ class LLMLinkRanker:
         use_info: bool = True,
         use_rag: bool = False,
         rag_top_k: int = 100,
+        data_dir: Optional[str] = None,
         retriever=None,
     ):
         """
@@ -29,6 +30,7 @@ class LLMLinkRanker:
             use_info: Whether to include node info in prompts
             use_rag: Whether to use RAG for candidate filtering
             rag_top_k: Number of candidates to retrieve before LLM ranking
+            data_dir: Data directory for loading embeddings (for RAG)
             retriever: CandidateRetriever instance (optional, created on demand)
         """
         self.model_name = model_name
@@ -36,6 +38,7 @@ class LLMLinkRanker:
         self.use_info = use_info
         self.use_rag = use_rag
         self.rag_top_k = rag_top_k
+        self.data_dir = data_dir
         self.retriever = retriever
 
     def rank(
@@ -74,27 +77,19 @@ class LLMLinkRanker:
                 # Ensure retriever is available
                 if self.retriever is None:
                     from artifact_graph.utils.retriever import CandidateRetriever
-                    import numpy as np
 
-                    # Build retriever from node metadata
-                    self.retriever = CandidateRetriever(
-                        strategy="hybrid",
-                        node_metadata=node_metadata,
-                        top_k=self.rag_top_k,
-                    )
+                    self.retriever = CandidateRetriever.from_data_dir(
+                        self.data_dir, top_k=self.rag_top_k,
+                    ) if self.data_dir else CandidateRetriever(top_k=self.rag_top_k)
 
-                # Retrieve top-k candidates (always include positives)
+                # Retrieve top-k candidates purely by retrieval score — no label peeking
                 filtered_candidates, retrieval_scores = filter_candidates_by_retrieval(
                     dataset_id, all_models_to_rank, self.retriever, G
                 )
 
-                # Ensure all positives are included
-                positive_set = set(positive_models)
-                filtered_set = set(filtered_candidates)
-                missing_positives = [m for m in positive_models if m not in filtered_set]
-
-                all_models_to_rank = filtered_candidates + missing_positives
-                print(f"  RAG: {len(positive_models + negative_candidates)} -> {len(all_models_to_rank)} candidates")
+                original_count = len(all_models_to_rank)
+                all_models_to_rank = filtered_candidates
+                print(f"  RAG: {original_count} -> {len(all_models_to_rank)} candidates")
 
             # Get model names, info, and neighbors
             model_info = {}

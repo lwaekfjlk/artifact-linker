@@ -15,10 +15,12 @@ def main():
     p.add_argument("--output-dir", default="../data/final_results")
     p.add_argument("--model-path", required=True)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--max-datasets", type=int, default=0)
-    p.add_argument("--max-models-per-dataset", type=int, default=20)
+    p.add_argument("--metric", default=None)
     p.add_argument("--embedding-mode", choices=["random", "embedding"], default="random",
                     help="Embedding mode: 'random' for ablation, 'embedding' for real node embeddings")
+    p.add_argument("--gnn-model", default="gatv2",
+                    choices=["gatv2", "gcn", "ncn", "ncnc", "neognn", "buddy"],
+                    help="GNN model architecture (default: gatv2)")
     args = p.parse_args()
 
     config = AttributeConfig(
@@ -27,9 +29,9 @@ def main():
         output_dir=args.output_dir,
         model_path=args.model_path,
         seed=args.seed,
-        max_datasets=args.max_datasets,
-        max_models_per_dataset=args.max_models_per_dataset,
+        metric_name=args.metric,
         embedding_mode=args.embedding_mode,
+        gnn_model=args.gnn_model,
     )
     run_attribute_ranking(config)
 

@@ -21,7 +21,6 @@ def main():
                             "jaccard", "adamic_adar", "preferential_attachment",
                             "resource_allocation", "katz"],
                    help="Ranking heuristic")
-    p.add_argument("--max-datasets", type=int, default=0, help="0 = all datasets")
     args = p.parse_args()
 
     config = LinkConfig(
@@ -31,7 +30,6 @@ def main():
         output_dir=args.output_dir,
         seed=args.seed,
         baseline_mode=args.mode,
-        max_datasets=args.max_datasets,
     )
     run_link_ranking(config)
 

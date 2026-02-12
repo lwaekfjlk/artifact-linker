@@ -10,6 +10,7 @@ try:
     from .gnn_attribute_trainer import (
         GNNAttributeTrainer, AttributeTrainingConfig, AttributeModelConfig,
         build_attribute_model, load_attribute_split, load_split_edge_metadata,
+        ATTR_MODEL_TYPES,
     )
     from .gnn_attribute_evaluator import GNNAttributeEvaluator
 
@@ -29,6 +30,7 @@ try:
         "build_attribute_model",
         "load_attribute_split",
         "load_split_edge_metadata",
+        "ATTR_MODEL_TYPES",
     ]
 except ImportError as e:
     print(f"Warning: GNN training not available: {e}")

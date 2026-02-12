@@ -22,7 +22,6 @@ def main():
                             "resource_allocation", "katz"],
                    help="Prediction heuristic")
     p.add_argument("--threshold", type=float, default=0.9)
-    p.add_argument("--max-pairs", type=int, default=0, help="0 = all pairs")
     args = p.parse_args()
 
     config = LinkConfig(
@@ -33,7 +32,6 @@ def main():
         seed=args.seed,
         baseline_mode=args.mode,
         threshold=args.threshold,
-        max_pairs=args.max_pairs,
     )
     run_link_prediction(config)
 

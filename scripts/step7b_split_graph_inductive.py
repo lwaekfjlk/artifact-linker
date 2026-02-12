@@ -91,21 +91,88 @@ def split_nodes(
     val_ratio: float = 0.1,
     test_ratio: float = 0.2,
     seed: int = 42,
+    stratify_degrees: Dict[int, int] | None = None,
+    degree_bins: int = 4,
 ) -> Tuple[Set[int], Set[int], Set[int]]:
     """Split nodes into train/val/test sets."""
     random.seed(seed)
     nodes = list(node_ids)
-    random.shuffle(nodes)
-    
-    n = len(nodes)
-    n_test = int(n * test_ratio)
-    n_val = int(n * val_ratio)
-    
-    return (
-        set(nodes[n_test + n_val:]),  # train
-        set(nodes[n_test:n_test + n_val]),  # val
-        set(nodes[:n_test]),  # test
+    if not stratify_degrees:
+        random.shuffle(nodes)
+        n = len(nodes)
+        n_test = int(n * test_ratio)
+        n_val = int(n * val_ratio)
+        return (
+            set(nodes[n_test + n_val:]),  # train
+            set(nodes[n_test:n_test + n_val]),  # val
+            set(nodes[:n_test]),  # test
+        )
+
+    node_degrees = [stratify_degrees.get(nid, 0) for nid in nodes]
+    boundaries = np.quantile(
+        np.array(node_degrees, dtype=float),
+        np.linspace(0.0, 1.0, max(2, degree_bins + 1)),
     )
+    boundaries = np.unique(boundaries)
+    num_buckets = max(1, len(boundaries) - 1)
+    buckets: List[List[int]] = [[] for _ in range(num_buckets)]
+
+    for nid, deg in zip(nodes, node_degrees):
+        bucket_idx = 0
+        if len(boundaries) > 1:
+            for i in range(len(boundaries) - 1):
+                lo = boundaries[i]
+                hi = boundaries[i + 1]
+                if i == len(boundaries) - 2:
+                    if deg >= lo and deg <= hi:
+                        bucket_idx = i
+                        break
+                elif deg >= lo and deg < hi:
+                    bucket_idx = i
+                    break
+        buckets[bucket_idx].append(nid)
+
+    train_nodes: Set[int] = set()
+    val_nodes: Set[int] = set()
+    test_nodes: Set[int] = set()
+    for bucket in buckets:
+        random.shuffle(bucket)
+        n = len(bucket)
+        n_test = int(n * test_ratio)
+        n_val = int(n * val_ratio)
+        test_nodes.update(bucket[:n_test])
+        val_nodes.update(bucket[n_test:n_test + n_val])
+        train_nodes.update(bucket[n_test + n_val:])
+
+    return train_nodes, val_nodes, test_nodes
+
+
+def _normalize_model_dataset_edge(u: int, v: int, node_metadata: Dict) -> Tuple[int, int] | None:
+    """Normalize edge direction to (model_id, dataset_id)."""
+    u_type = node_metadata.get(u, {}).get("type")
+    v_type = node_metadata.get(v, {}).get("type")
+    if u_type == "model" and v_type == "dataset":
+        return u, v
+    if u_type == "dataset" and v_type == "model":
+        return v, u
+    return None
+
+
+def _build_node_degrees(
+    node_metadata: Dict,
+    edges_with_metrics: List[Tuple[int, int]],
+    edges_no_metrics: List[Tuple[int, int]],
+) -> Dict[int, int]:
+    """Build node degree map on full observed graph edge list."""
+    degree: Dict[int, int] = {}
+    for u, v in edges_with_metrics + edges_no_metrics:
+        normalized = _normalize_model_dataset_edge(u, v, node_metadata)
+        if normalized is None:
+            continue
+        model_id, dataset_id = normalized
+        degree[model_id] = degree.get(model_id, 0) + 1
+        degree[dataset_id] = degree.get(dataset_id, 0) + 1
+    return degree
 
 
 def get_edge_split(model_id: int, dataset_id: int, mode: str,
@@ -140,6 +207,8 @@ def create_inductive_split(
     val_ratio: float = 0.1,
     test_ratio: float = 0.2,
     seed: int = 42,
+    stratify_by_degree: bool = False,
+    degree_bins: int = 4,
 ) -> Dict:
     """
     Create inductive split.
@@ -153,18 +222,36 @@ def create_inductive_split(
     
     print(f"Models: {len(model_ids)}, Datasets: {len(dataset_ids)}")
     
+    node_degrees = _build_node_degrees(node_metadata, edges_with_metrics, edges_no_metrics)
+
     # Split nodes based on mode
     if mode == "new_models":
-        train_m, val_m, test_m = split_nodes(model_ids, val_ratio, test_ratio, seed)
+        model_degree_map = {nid: node_degrees.get(nid, 0) for nid in model_ids} if stratify_by_degree else None
+        train_m, val_m, test_m = split_nodes(
+            model_ids, val_ratio, test_ratio, seed,
+            stratify_degrees=model_degree_map, degree_bins=degree_bins
+        )
         train_d = val_d = test_d = set(dataset_ids)
         print(f"Model split - Train: {len(train_m)}, Val: {len(val_m)}, Test: {len(test_m)}")
     elif mode == "new_datasets":
-        train_d, val_d, test_d = split_nodes(dataset_ids, val_ratio, test_ratio, seed)
+        dataset_degree_map = {nid: node_degrees.get(nid, 0) for nid in dataset_ids} if stratify_by_degree else None
+        train_d, val_d, test_d = split_nodes(
+            dataset_ids, val_ratio, test_ratio, seed,
+            stratify_degrees=dataset_degree_map, degree_bins=degree_bins
+        )
         train_m = val_m = test_m = set(model_ids)
         print(f"Dataset split - Train: {len(train_d)}, Val: {len(val_d)}, Test: {len(test_d)}")
     else:  # new_both
-        train_m, val_m, test_m = split_nodes(model_ids, val_ratio, test_ratio, seed)
-        train_d, val_d, test_d = split_nodes(dataset_ids, val_ratio, test_ratio, seed + 1)
+        model_degree_map = {nid: node_degrees.get(nid, 0) for nid in model_ids} if stratify_by_degree else None
+        dataset_degree_map = {nid: node_degrees.get(nid, 0) for nid in dataset_ids} if stratify_by_degree else None
+        train_m, val_m, test_m = split_nodes(
+            model_ids, val_ratio, test_ratio, seed,
+            stratify_degrees=model_degree_map, degree_bins=degree_bins
+        )
+        train_d, val_d, test_d = split_nodes(
+            dataset_ids, val_ratio, test_ratio, seed + 1,
+            stratify_degrees=dataset_degree_map, degree_bins=degree_bins
+        )
         print(f"Model split - Train: {len(train_m)}, Val: {len(val_m)}, Test: {len(test_m)}")
         print(f"Dataset split - Train: {len(train_d)}, Val: {len(val_d)}, Test: {len(test_d)}")
     
@@ -225,26 +312,27 @@ def _save_node_embeddings(input_dir: Path, output_dir: Path, num_nodes: int, see
     """
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Copy real embeddings
+    # Copy real embeddings and detect dimension
     src = input_dir / "node_embeddings_voyage.npy"
     dst = output_dir / "node_embeddings_voyage.npy"
+    emb_dim = 1024  # default fallback
     if src.exists():
         shutil.copy2(src, dst)
         arr = np.load(dst, allow_pickle=False)
         if hasattr(arr.dtype, "names") and arr.dtype.names and "embedding" in arr.dtype.names:
-            dim = arr["embedding"].shape[1]
+            emb_dim = arr["embedding"].shape[1]
         else:
-            dim = arr.shape[1]
-        print(f"   Copied real embeddings → {dst} (dim={dim})")
+            emb_dim = arr.shape[1]
+        print(f"   Copied real embeddings → {dst} (dim={emb_dim})")
     else:
         print(f"   ⚠️ Real embeddings not found at {src}, skipping")
 
-    # Generate and save random embeddings (for ablation)
+    # Generate random embeddings with SAME dimension as real embeddings
     rng = np.random.RandomState(seed)
-    random_emb = rng.randn(num_nodes, 768).astype(np.float32)
+    random_emb = rng.randn(num_nodes, emb_dim).astype(np.float32)
     random_dst = output_dir / "node_embeddings_random.npy"
     np.save(random_dst, random_emb)
-    print(f"   Generated random embeddings → {random_dst} (dim=768, seed={seed})")
+    print(f"   Generated random embeddings → {random_dst} (dim={emb_dim}, seed={seed})")
 
 
 def save_split(
@@ -279,9 +367,11 @@ def main():
     parser.add_argument("--input-dir", default="../data/artifact_graph_data_v2_1125")
     parser.add_argument("--output-dir", default="../data/artifact_graph_splits_v2_1125_inductive")
     parser.add_argument("--mode", choices=["new_models", "new_datasets", "new_both"], default="new_models")
-    parser.add_argument("--val-ratio", type=float, default=0.1)
+    parser.add_argument("--val-ratio", type=float, default=0.0)
     parser.add_argument("--test-ratio", type=float, default=0.2)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--stratify-by-degree", action="store_true")
+    parser.add_argument("--degree-bins", type=int, default=4)
     args = parser.parse_args()
     
     random.seed(args.seed)
@@ -309,7 +399,8 @@ def main():
     print("\n3. Creating split...")
     split_data = create_inductive_split(
         node_metadata, edges_with_metrics, edges_no_metrics,
-        args.mode, args.val_ratio, args.test_ratio, args.seed
+        args.mode, args.val_ratio, args.test_ratio, args.seed,
+        args.stratify_by_degree, args.degree_bins
     )
     
     # Extract per-split edge metadata from full normalized metadata
@@ -327,7 +418,7 @@ def main():
     
     # Save splits
     print("\n4. Saving splits...")
-    output_dir = Path(args.output_dir) / args.mode
+    output_dir = Path(args.output_dir)
     
     stats = {
         "train": save_split(output_dir / "train_split", train_undirected, split_data["edges"]["train"], node_metadata, train_edge_meta),
@@ -348,6 +439,8 @@ def main():
         "val_ratio": args.val_ratio,
         "test_ratio": args.test_ratio,
         "seed": args.seed,
+        "stratify_by_degree": args.stratify_by_degree,
+        "degree_bins": args.degree_bins,
         "source": "edge_metadata_normalized.json",
         "negative_sampling": "full (all unconnected model-dataset pairs)",
         "edges_with_metrics": len(edges_with_metrics),

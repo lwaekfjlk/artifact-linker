@@ -30,6 +30,9 @@ def main():
                     help="Path to save trained model (default: auto-generated in output-dir)")
     p.add_argument("--threshold", type=float, default=0.9,
                     help="Probability threshold for F1/precision/recall (default: 0.5)")
+    p.add_argument("--neg-ratio", type=int, default=None,
+                    help="Negative:positive sampling ratio for training (e.g. 5 for 1:5). "
+                         "None = use all negatives. Eval always uses full negatives.")
     args = p.parse_args()
 
     config = LinkConfig(
@@ -48,6 +51,7 @@ def main():
         gnn_model=args.gnn_model,
         model_path=args.save_model_path,
         threshold=args.threshold,
+        neg_ratio=args.neg_ratio,
     )
     run_link_prediction(config)
 

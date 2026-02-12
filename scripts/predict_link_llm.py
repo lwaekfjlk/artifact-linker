@@ -6,8 +6,8 @@ With RAG enabled, retrieval scores are computed for each pair to help
 prioritize and augment predictions.
 
 Examples:
-    python predict_link_llm.py --max-pairs 1000
-    python predict_link_llm.py --use-rag --rag-strategy hybrid
+    python predict_link_llm.py
+    python predict_link_llm.py --use-rag
 """
 import argparse
 import sys
@@ -31,17 +31,14 @@ def main():
     p.add_argument("--model", default="openai/gpt-4o")
     p.add_argument("--hops", type=int, default=1)
     p.add_argument("--no-info", action="store_false", dest="use_info")
-    p.add_argument("--max-pairs", type=int, default=5000)
     p.add_argument("--workers", type=int, default=4)
 
     # RAG options
     p.add_argument("--use-rag", action="store_true",
                    help="Enable RAG retrieval scoring")
-    p.add_argument("--rag-top-k", type=int, default=100,
+    p.add_argument("--rag-top-k", type=int, default=5,
                    help="Top-k for retrieval scoring")
-    p.add_argument("--rag-strategy", default="hybrid",
-                   choices=["embedding", "bm25", "heuristic", "hybrid"],
-                   help="Retrieval strategy")
+    p.add_argument("--rag-strategy", default="embedding", choices=["embedding"], help="Retrieval strategy")
     args = p.parse_args()
 
     config = LinkConfig(
@@ -53,7 +50,6 @@ def main():
         llm_model=args.model,
         hops=args.hops,
         use_info=args.use_info,
-        max_pairs=args.max_pairs,
         workers=args.workers,
         # RAG
         use_rag=args.use_rag,

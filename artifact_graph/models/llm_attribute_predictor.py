@@ -166,7 +166,6 @@ class LLMAttributePredictor:
                 prompt += "- (no other models)\n"
 
         prompt += f"\n{prediction_instruction}"
-        breakpoint()
         return prompt
 
     def _parse_llm_answer(self, answer, model_name, dataset_name):

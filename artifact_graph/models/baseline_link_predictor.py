@@ -101,47 +101,42 @@ class BaselineLinkPredictor:
                 score += 1 / degree
         return score
 
+    def _precompute_katz(self, G: nx.Graph):
+        """Precompute Katz score matrix using sparse matrix powers (one-time cost)."""
+        import scipy.sparse as sp
+
+        nodes = sorted(G.nodes())
+        self._katz_node_to_idx = {n: i for i, n in enumerate(nodes)}
+        n = len(nodes)
+
+        A = nx.to_scipy_sparse_array(G, nodelist=nodes, format="csr", dtype=np.float64)
+        A.setdiag(0)
+        A.eliminate_zeros()
+
+        # Katz score = sum_{l=2}^{4} beta^l * A^l  (skip l=1 since direct edges are not paths)
+        A2 = A.dot(A)
+        A3 = A2.dot(A)
+        A4 = A3.dot(A)
+
+        self._katz_matrix = (
+            (self.beta ** 2) * A2
+            + (self.beta ** 3) * A3
+            + (self.beta ** 4) * A4
+        )
+        self._katz_matrix.setdiag(0)
+        self._katz_matrix.eliminate_zeros()
+        print(f"Precomputed Katz matrix: {n} nodes, beta={self.beta}, nnz={self._katz_matrix.nnz}")
+
     def _get_katz_score(self, model_id: int, dataset_id: int, G: nx.Graph) -> float:
-        """Calculate simplified Katz centrality score for link prediction."""
-        try:
-            # For link prediction, we should NOT consider direct paths (since we're predicting missing links)
-            # Instead, we calculate Katz-like score based on paths through intermediary nodes
-            
-            # Create a temporary graph without the potential edge
-            G_temp = G.copy()
-            if G_temp.has_edge(model_id, dataset_id):
-                G_temp.remove_edge(model_id, dataset_id)
-            
-            score = 0.0
-            # Calculate score based on paths of length 2, 3, 4 (limited for efficiency)
-            for path_length in range(2, 5):  # paths of length 2, 3, 4
-                try:
-                    # Count all paths of this length
-                    if path_length == 2:
-                        # Paths of length 2: model -> intermediate -> dataset
-                        model_neighbors = set(G_temp.neighbors(model_id))
-                        dataset_neighbors = set(G_temp.neighbors(dataset_id))
-                        common_neighbors = model_neighbors.intersection(dataset_neighbors)
-                        paths_count = len(common_neighbors)
-                    else:
-                        # For longer paths, use a simplified approximation
-                        # This is computationally expensive, so we use a heuristic
-                        paths_count = 0
-                        if nx.has_path(G_temp, model_id, dataset_id):
-                            try:
-                                shortest_path = nx.shortest_path_length(G_temp, model_id, dataset_id)
-                                if shortest_path == path_length:
-                                    paths_count = 1  # Simplified: assume 1 path of this length
-                            except:
-                                paths_count = 0
-                    
-                    score += (self.beta ** path_length) * paths_count
-                except:
-                    continue
-            
-            return float(score)
-        except:
+        """Look up precomputed Katz score for a node pair."""
+        if not hasattr(self, "_katz_matrix") or self._katz_matrix is None:
+            self._precompute_katz(G)
+
+        i = self._katz_node_to_idx.get(model_id)
+        j = self._katz_node_to_idx.get(dataset_id)
+        if i is None or j is None:
             return 0.0
+        return float(self._katz_matrix[i, j])
 
     def predict(
         self,

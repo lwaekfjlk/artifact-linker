@@ -22,6 +22,9 @@ def main():
     p.add_argument("--dropout", type=float, default=0.2)
     p.add_argument("--embedding-mode", choices=["random", "embedding"], default="random",
                     help="Embedding mode: 'random' for ablation, 'embedding' for real node embeddings")
+    p.add_argument("--gnn-model", default="gatv2",
+                    choices=["gatv2", "gcn", "ncn", "ncnc", "neognn", "buddy"],
+                    help="GNN model architecture (default: gatv2)")
     p.add_argument("--save-model-path", default="",
                     help="Path to save trained model (default: auto-generated in output-dir)")
     args = p.parse_args()
@@ -38,6 +41,7 @@ def main():
         heads=args.heads,
         dropout=args.dropout,
         embedding_mode=args.embedding_mode,
+        gnn_model=args.gnn_model,
         model_path=args.save_model_path,
     )
     run_attribute_prediction(config)

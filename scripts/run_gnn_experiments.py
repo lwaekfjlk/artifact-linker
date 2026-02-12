@@ -211,7 +211,6 @@ def main():
     parser.add_argument("--output_dir", type=str, default="scripts/output", help="输出目录")
     parser.add_argument("--metric_name", type=str, default="accuracy", help="属性预测/排名的指标名称")
     parser.add_argument("--max_predictions", type=int, default=100, help="最大预测数量")
-    parser.add_argument("--max_datasets", type=int, default=20, help="最大测试数据集数量")
     parser.add_argument("--seed", type=int, default=42, help="随机种子")
     parser.add_argument("--skip_training", action="store_true", help="跳过训练，直接运行预测/排名")
     parser.add_argument(
@@ -283,8 +282,6 @@ def main():
             + [
                 "--output_file",
                 str(output_dir / "gnn_link_rankings.json"),
-                "--max_datasets",
-                str(args.max_datasets),
             ]
         )
         experiments.append((link_rank_cmd, "GNN链接排名"))
@@ -315,8 +312,6 @@ def main():
                 str(output_dir / "gnn_attribute_rankings.json"),
                 "--metric_name",
                 args.metric_name,
-                "--max_datasets",
-                str(args.max_datasets),
             ]
         )
         experiments.append((attr_rank_cmd, f"GNN属性排名 ({args.metric_name})"))

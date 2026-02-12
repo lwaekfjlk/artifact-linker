@@ -19,7 +19,6 @@ def main():
     p.add_argument("--model", default="openai/gpt-4o")
     p.add_argument("--hops", type=int, default=1)
     p.add_argument("--no-info", action="store_false", dest="use_info")
-    p.add_argument("--max-pairs", type=int, default=10)
     p.add_argument("--workers", type=int, default=4)
     args = p.parse_args()
 
@@ -32,7 +31,6 @@ def main():
         llm_model=args.model,
         hops=args.hops,
         use_info=args.use_info,
-        max_pairs=args.max_pairs,
         workers=args.workers,
     )
     run_attribute_prediction(config)

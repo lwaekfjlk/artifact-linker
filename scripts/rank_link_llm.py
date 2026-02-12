@@ -2,15 +2,15 @@
 """
 LLM-based link ranking with optional RAG retrieval.
 
-Without RAG: LLM ranks ALL ~2800 candidate models (slow, expensive)
-With RAG: Retrieval filters to top-k candidates, then LLM re-ranks (fast, cheap)
+LLM ranks all test datasets.
+With RAG: retrieval filters model candidates per dataset before LLM ranking.
 
 Examples:
-    # Without RAG (all candidates)
-    python rank_link_llm.py --max-datasets 5
+    # Rank all datasets
+    python rank_link_llm.py
 
     # With RAG (recommended for large-scale)
-    python rank_link_llm.py --use-rag --rag-top-k 50 --rag-strategy hybrid
+    python rank_link_llm.py --use-rag --rag-top-k 50
 """
 import argparse
 import sys
@@ -37,7 +37,6 @@ def main():
     p.add_argument("--model", default="openai/gpt-4o")
     p.add_argument("--hops", type=int, default=1)
     p.add_argument("--no-info", action="store_false", dest="use_info")
-    p.add_argument("--max-datasets", type=int, default=0, help="0 = all datasets")
     p.add_argument("--workers", type=int, default=4)
 
     # RAG options
@@ -45,8 +44,8 @@ def main():
                    help="Enable RAG retrieval before LLM ranking")
     p.add_argument("--rag-top-k", type=int, default=100,
                    help="Number of candidates to retrieve (default: 100)")
-    p.add_argument("--rag-strategy", default="hybrid",
-                   choices=["embedding", "bm25", "heuristic", "hybrid"],
+    p.add_argument("--rag-strategy", default="embedding",
+                   choices=["embedding"],
                    help="Retrieval strategy")
     args = p.parse_args()
 
@@ -59,7 +58,6 @@ def main():
         llm_model=args.model,
         hops=args.hops,
         use_info=args.use_info,
-        max_datasets=args.max_datasets,
         workers=args.workers,
         # RAG
         use_rag=args.use_rag,

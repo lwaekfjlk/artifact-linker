@@ -17,9 +17,7 @@ def main():
     p.add_argument("--output-dir", default="../data/final_results")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--mode", default="dataset_average")
-    p.add_argument("--metric", default="accuracy")
-    p.add_argument("--max-datasets", type=int, default=0)
-    p.add_argument("--max-models-per-dataset", type=int, default=20)
+    p.add_argument("--metric", default=None)
     args = p.parse_args()
 
     config = AttributeConfig(
@@ -30,8 +28,6 @@ def main():
         seed=args.seed,
         baseline_mode=args.mode,
         metric_name=args.metric,
-        max_datasets=args.max_datasets,
-        max_models_per_dataset=args.max_models_per_dataset,
     )
     run_attribute_ranking(config)
 
