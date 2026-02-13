@@ -50,9 +50,12 @@ def run(config: LinkConfig, output: Path) -> Dict[str, Any]:
     evaluator = GNNLinkEvaluator(threshold=config.threshold)
     node_degrees = degree(train_data.edge_index[0], train_data.num_nodes)
 
+    # Use test_data.edge_index for encoding at test time.
+    # In the support-edge inductive setting, test_data.edge_index includes
+    # support edges so GNN can do message passing for new test nodes.
     model.eval()
     with torch.no_grad():
-        z = model.encode(train_data.x, train_data.edge_index)
+        z = model.encode(test_data.x, test_data.edge_index)
     test_metrics, test_preds = evaluator.evaluate(model, z, test_split, node_degrees, return_predictions=True)
     evaluator.print_metrics(test_metrics)
 
@@ -60,9 +63,11 @@ def run(config: LinkConfig, output: Path) -> Dict[str, Any]:
     with open(output, "w") as f:
         json.dump(convert_numpy_types({"test_metrics": test_metrics, "test_predictions": test_preds}), f, indent=2)
 
+    from .runner_utils import detect_split_type
+    split_prefix = detect_split_type(config.split_dir)
     emb_tag = "random" if config.embedding_mode == "random" else "emb"
     model_path = Path(config.model_path) if config.model_path else (
-        Path(config.output_dir) / f"gnn_{config.gnn_model}_link_prediction_model_{emb_tag}.pth"
+        Path(config.output_dir) / f"{split_prefix}_gnn_{config.gnn_model}_link_prediction_model_{emb_tag}.pth"
     )
     trainer.save_model(model_path, model_cfg)
     print(f"Saved: {output}, {model_path}")

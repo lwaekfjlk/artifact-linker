@@ -10,6 +10,32 @@ import numpy as np
 from tqdm import tqdm
 
 
+def detect_split_type(split_dir: str | Path) -> str:
+    """Detect split type (trans/induc) from split_info.json.
+
+    Returns 'trans' or 'induc' prefix for output file naming.
+    Falls back to 'unknown' if detection fails.
+    """
+    import json
+
+    info_path = Path(split_dir) / "split_info.json"
+    if info_path.exists():
+        with open(info_path) as f:
+            info = json.load(f)
+        split_type = info.get("type", "")
+        if "transductive" in split_type:
+            return "trans"
+        elif "inductive" in split_type:
+            return "induc"
+    # Fallback: infer from directory name
+    dir_name = str(split_dir).lower()
+    if "transductive" in dir_name or "_trans" in dir_name:
+        return "trans"
+    elif "inductive" in dir_name or "_induc" in dir_name:
+        return "induc"
+    return "unknown"
+
+
 def load_node_embeddings(split_dir: str | Path, mode: str):
     """Load node embeddings from split root."""
     import torch

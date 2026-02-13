@@ -10,7 +10,7 @@ class BaselineLinkPredictor:
     VALID_MODES = [
         "downloads", "random", "connectivity", "common_neighbors",
         "jaccard", "adamic_adar", "preferential_attachment",
-        "resource_allocation", "katz",
+        "resource_allocation", "katz", "matrix_factorization",
     ]
 
     def __init__(self, mode: str = "downloads", **kwargs):
@@ -56,6 +56,10 @@ class BaselineLinkPredictor:
         elif mode == "katz":
             self.threshold = kwargs.get("threshold", 0.01)
             self.beta = kwargs.get("beta", 0.1)
+        elif mode == "matrix_factorization":
+            self.threshold = kwargs.get("threshold", 0.5)
+            self.mf_rank = kwargs.get("mf_rank", 64)
+            self._mf_scores = None
 
     def _get_common_neighbors_score(self, model_id: int, dataset_id: int, G: nx.Graph) -> float:
         """Count common neighbors between model and dataset."""
@@ -138,6 +142,40 @@ class BaselineLinkPredictor:
             return 0.0
         return float(self._katz_matrix[i, j])
 
+    def _precompute_mf(self, G: nx.Graph, node_metadata: dict):
+        """Precompute Matrix Factorization scores via truncated SVD on the adjacency matrix."""
+        from scipy.sparse.linalg import svds
+        import scipy.sparse as sp
+
+        nodes = sorted(G.nodes())
+        node_to_idx = {n: i for i, n in enumerate(nodes)}
+        n = len(nodes)
+
+        A = nx.to_scipy_sparse_array(G, nodelist=nodes, format="csr", dtype=np.float64)
+        A.setdiag(0)
+        A.eliminate_zeros()
+
+        k = min(self.mf_rank, min(A.shape) - 1)
+        U, S, Vt = svds(A.astype(np.float64), k=k)
+
+        # Reconstruct: score(i, j) = (U * S) @ Vt  -> row i dot col j
+        U_S = U * S[np.newaxis, :]  # (n, k)
+        self._mf_U_S = U_S
+        self._mf_Vt = Vt  # (k, n)
+        self._mf_node_to_idx = node_to_idx
+        print(f"Precomputed MF: {n} nodes, rank={k}")
+
+    def _get_mf_score(self, model_id: int, dataset_id: int, G: nx.Graph, node_metadata: dict) -> float:
+        """Look up precomputed MF score for a node pair."""
+        if self._mf_scores is None and not hasattr(self, "_mf_U_S"):
+            self._precompute_mf(G, node_metadata)
+
+        i = self._mf_node_to_idx.get(model_id)
+        j = self._mf_node_to_idx.get(dataset_id)
+        if i is None or j is None:
+            return 0.0
+        return float(self._mf_U_S[i] @ self._mf_Vt[:, j])
+
     def predict(
         self,
         model_id: int,
@@ -156,6 +194,7 @@ class BaselineLinkPredictor:
                 "preferential_attachment": self._predict_preferential_attachment,
                 "resource_allocation": self._predict_resource_allocation,
                 "katz": self._predict_katz,
+                "matrix_factorization": self._predict_matrix_factorization,
             }.get(self.mode)
 
             if predict_fn is None:
@@ -252,4 +291,10 @@ class BaselineLinkPredictor:
         score = self._get_katz_score(model_id, dataset_id, G)
         prediction = score >= self.threshold
         reason = f"Katz score: {score:.4f} ({'✓' if prediction else '✗'} >= {self.threshold})"
+        return {"prediction": prediction, "reason": reason, "score": score}
+
+    def _predict_matrix_factorization(self, model_id: int, dataset_id: int, G: nx.Graph, node_metadata: dict) -> Dict[str, Any]:
+        score = self._get_mf_score(model_id, dataset_id, G, node_metadata)
+        prediction = score >= self.threshold
+        reason = f"MF score: {score:.4f} ({'✓' if prediction else '✗'} >= {self.threshold})"
         return {"prediction": prediction, "reason": reason, "score": score}

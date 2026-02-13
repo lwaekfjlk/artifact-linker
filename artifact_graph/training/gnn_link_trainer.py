@@ -185,6 +185,8 @@ class GNNLinkTrainer:
 
             if epoch % self.config.eval_every == 0 or epoch == self.config.epochs:
                 self.model.eval()
+                # Always use train_data for validation encoding during training.
+                # Support edges are only used at final test time, not during training.
                 with torch.no_grad():
                     z = self.model.encode(train_data.x, train_data.edge_index)
 
@@ -293,6 +295,7 @@ def build_link_model(config: LinkModelConfig, device: torch.device) -> nn.Module
             heads=config.heads,
             dropout=config.dropout,
             backbone=bb,
+            decoder="bilinear"
         )
     elif mt in ("ncn", "ncnc"):
         from ..models.ncn_link_predictor import NCNLinkPredictor

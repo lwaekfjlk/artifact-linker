@@ -59,7 +59,9 @@ def run(config: AttributeConfig, output: Path) -> Dict[str, Any]:
         model.eval()
 
         x = load_node_embeddings(config.split_dir, config.embedding_mode).to(device)
-        edges = np.load(Path(config.split_dir) / "train_split" / "edges.npz")["edges"]
+        # Use test_split msg-passing graph for ranking (includes support edges
+        # in the inductive support setting for GNN message passing on new nodes)
+        edges = np.load(Path(config.split_dir) / "test_split" / "edges.npz")["edges"]
         if edges.shape[0] != 2:
             edges = edges.T
         edge_index = torch.from_numpy(edges).long().to(device)

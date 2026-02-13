@@ -19,7 +19,7 @@ def main():
     p.add_argument("--mode", default="downloads",
                    choices=["downloads", "random", "connectivity", "common_neighbors",
                             "jaccard", "adamic_adar", "preferential_attachment",
-                            "resource_allocation", "katz"],
+                            "resource_allocation", "katz", "matrix_factorization"],
                    help="Ranking heuristic")
     args = p.parse_args()
 

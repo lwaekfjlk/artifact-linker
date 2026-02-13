@@ -83,13 +83,21 @@ class GNNEncoder(nn.Module):
                 dims.append(hidden_channels)
 
         elif backbone == "gcn":
-            self.convs.append(GCNConv(in_channels, hidden_channels, cached=False, normalize=True))
-            self.norms.append(GraphNorm(hidden_channels))
+            # Use hidden_channels * heads as effective width to match GATv2 param count
+            gcn_dim = hidden_channels * heads
+            self.convs.append(GCNConv(in_channels, gcn_dim, cached=False, normalize=True))
+            self.norms.append(GraphNorm(gcn_dim))
             self.acts.append(nn.PReLU())
-            dims.append(hidden_channels)
+            dims.append(gcn_dim)
 
-            for _ in range(num_layers - 1):
-                self.convs.append(GCNConv(hidden_channels, hidden_channels, cached=False, normalize=True))
+            for _ in range(num_layers - 2):
+                self.convs.append(GCNConv(gcn_dim, gcn_dim, cached=False, normalize=True))
+                self.norms.append(GraphNorm(gcn_dim))
+                self.acts.append(nn.PReLU())
+                dims.append(gcn_dim)
+
+            if num_layers > 1:
+                self.convs.append(GCNConv(gcn_dim, hidden_channels, cached=False, normalize=True))
                 self.norms.append(GraphNorm(hidden_channels))
                 self.acts.append(nn.PReLU())
                 dims.append(hidden_channels)

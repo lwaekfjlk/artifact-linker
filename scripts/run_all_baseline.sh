@@ -11,7 +11,7 @@ mkdir -p "$LOGDIR"
 
 DATA_DIR="$PROJ_ROOT/data/artifact_graph_data_v2_1125"
 SPLIT_TRANS="$PROJ_ROOT/data/artifact_graph_splits_v2_1125_transductive"
-SPLIT_INDUC="$PROJ_ROOT/data/artifact_graph_splits_v2_1125_inductive"
+SPLIT_INDUC="$PROJ_ROOT/data/artifact_graph_splits_v2_1125_inductive_support"
 OUTPUT_DIR="$PROJ_ROOT/data/final_results"
 
 # ==================== Link Prediction ====================
@@ -26,6 +26,7 @@ python predict_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_TRANS
 python predict_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_TRANS" --output-dir "$OUTPUT_DIR" --mode preferential_attachment   2>&1 | tee "$LOGDIR/link_pred_trans_baseline_preferential_attachment.log"
 python predict_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_TRANS" --output-dir "$OUTPUT_DIR" --mode resource_allocation       2>&1 | tee "$LOGDIR/link_pred_trans_baseline_resource_allocation.log"
 python predict_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_TRANS" --output-dir "$OUTPUT_DIR" --mode katz                     2>&1 | tee "$LOGDIR/link_pred_trans_baseline_katz.log"
+python predict_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_TRANS" --output-dir "$OUTPUT_DIR" --mode matrix_factorization   2>&1 | tee "$LOGDIR/link_pred_trans_baseline_matrix_factorization.log"
 
 # -- Inductive --
 python predict_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_INDUC" --output-dir "$OUTPUT_DIR" --mode downloads              2>&1 | tee "$LOGDIR/link_pred_induc_baseline_downloads.log"
@@ -37,6 +38,7 @@ python predict_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_INDUC
 python predict_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_INDUC" --output-dir "$OUTPUT_DIR" --mode preferential_attachment   2>&1 | tee "$LOGDIR/link_pred_induc_baseline_preferential_attachment.log"
 python predict_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_INDUC" --output-dir "$OUTPUT_DIR" --mode resource_allocation       2>&1 | tee "$LOGDIR/link_pred_induc_baseline_resource_allocation.log"
 python predict_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_INDUC" --output-dir "$OUTPUT_DIR" --mode katz                     2>&1 | tee "$LOGDIR/link_pred_induc_baseline_katz.log"
+python predict_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_INDUC" --output-dir "$OUTPUT_DIR" --mode matrix_factorization   2>&1 | tee "$LOGDIR/link_pred_induc_baseline_matrix_factorization.log"
 
 # ==================== Link Ranking ====================
 
@@ -50,6 +52,7 @@ python rank_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_TRANS" -
 python rank_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_TRANS" --output-dir "$OUTPUT_DIR" --mode preferential_attachment   2>&1 | tee "$LOGDIR/link_rank_trans_baseline_preferential_attachment.log"
 python rank_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_TRANS" --output-dir "$OUTPUT_DIR" --mode resource_allocation       2>&1 | tee "$LOGDIR/link_rank_trans_baseline_resource_allocation.log"
 python rank_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_TRANS" --output-dir "$OUTPUT_DIR" --mode katz                     2>&1 | tee "$LOGDIR/link_rank_trans_baseline_katz.log"
+python rank_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_TRANS" --output-dir "$OUTPUT_DIR" --mode matrix_factorization   2>&1 | tee "$LOGDIR/link_rank_trans_baseline_matrix_factorization.log"
 
 # -- Inductive --
 python rank_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_INDUC" --output-dir "$OUTPUT_DIR" --mode downloads              2>&1 | tee "$LOGDIR/link_rank_induc_baseline_downloads.log"
@@ -61,6 +64,7 @@ python rank_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_INDUC" -
 python rank_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_INDUC" --output-dir "$OUTPUT_DIR" --mode preferential_attachment   2>&1 | tee "$LOGDIR/link_rank_induc_baseline_preferential_attachment.log"
 python rank_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_INDUC" --output-dir "$OUTPUT_DIR" --mode resource_allocation       2>&1 | tee "$LOGDIR/link_rank_induc_baseline_resource_allocation.log"
 python rank_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_INDUC" --output-dir "$OUTPUT_DIR" --mode katz                     2>&1 | tee "$LOGDIR/link_rank_induc_baseline_katz.log"
+python rank_link_baseline.py --data-dir "$DATA_DIR" --split-dir "$SPLIT_INDUC" --output-dir "$OUTPUT_DIR" --mode matrix_factorization   2>&1 | tee "$LOGDIR/link_rank_induc_baseline_matrix_factorization.log"
 
 # ==================== Attribute Prediction ====================
 

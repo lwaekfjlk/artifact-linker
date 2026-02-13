@@ -47,11 +47,13 @@ def run(config: AttributeConfig, output: Path) -> Dict[str, Any]:
     print(f"Model: {config.gnn_model} | "
           f"params: {sum(p.numel() for p in model.parameters()):,}")
     trainer = GNNAttributeTrainer(model, device, train_cfg)
+    # Use G_tr for validation encoding during training (support edges only used at test time)
     trainer.train(G_tr, S_tr, G_tr, S_va)
 
     model.eval()
     evaluator = GNNAttributeEvaluator()
-    test_metrics, test_records = evaluator.evaluate(model, G_tr, S_te, return_preds=True)
+    # Use G_te for test encoding (may include support edges in inductive setting)
+    test_metrics, test_records = evaluator.evaluate(model, G_te, S_te, return_preds=True)
     pred_vals = [float(r["prediction"]) for r in test_records]
     true_vals = [float(r["ground_truth"]) for r in test_records]
     method_name = f"GNN ({config.embedding_mode})"
@@ -61,10 +63,12 @@ def run(config: AttributeConfig, output: Path) -> Dict[str, Any]:
     with open(output, "w") as f:
         json.dump({"split": "test", "num_records": len(test_records), "records": test_records}, f, indent=2)
 
+    from .runner_utils import detect_split_type
+    split_prefix = detect_split_type(config.split_dir)
     emb_tag = "random" if config.embedding_mode == "random" else "emb"
     model_tag = config.gnn_model
     model_path = Path(config.model_path) if config.model_path else (
-        Path(config.output_dir) / f"gnn_{model_tag}_attribute_prediction_model_{emb_tag}.pth"
+        Path(config.output_dir) / f"{split_prefix}_gnn_{model_tag}_attribute_prediction_model_{emb_tag}.pth"
     )
     trainer.save_model(model_path, model_cfg)
     print(f"Saved: {output}, {model_path}")

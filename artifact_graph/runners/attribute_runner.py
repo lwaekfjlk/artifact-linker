@@ -55,16 +55,23 @@ class AttributeConfig:
 
 
 def _get_output_path(config: AttributeConfig, task: str) -> Path:
-    """Generate output path based on configuration."""
+    """Generate output path based on configuration.
+
+    Includes a split-type prefix (trans_/induc_) to avoid overwriting
+    results when running both transductive and inductive experiments.
+    """
+    from .runner_utils import detect_split_type
+    split_prefix = detect_split_type(config.split_dir)
+
     if config.method == "gnn":
         emb_tag = "random" if config.embedding_mode == "random" else "emb"
         model_tag = config.gnn_model
-        return Path(config.output_dir) / f"gnn_{model_tag}_attr_{task}_{emb_tag}.json"
+        return Path(config.output_dir) / f"{split_prefix}_gnn_{model_tag}_attr_{task}_{emb_tag}.json"
     elif config.method == "llm":
         safe_name = config.llm_model.replace("/", "_")
-        return Path(config.output_dir) / f"llm_attr_{task}_{config.hops}hop_{safe_name}.json"
+        return Path(config.output_dir) / f"{split_prefix}_llm_attr_{task}_{config.hops}hop_{safe_name}.json"
     else:
-        return Path(config.output_dir) / f"baseline_attr_{task}_{config.baseline_mode}.json"
+        return Path(config.output_dir) / f"{split_prefix}_baseline_attr_{task}_{config.baseline_mode}.json"
 
 
 def _build_attr_ranking_tasks(

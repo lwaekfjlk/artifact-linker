@@ -166,6 +166,8 @@ class GNNAttributeTrainer:
             eval_freq = 10 if epoch <= 50 else 25
             if epoch % eval_freq == 0 or epoch == self.config.epochs:
                 self.model.eval()
+                # Always use G_train for validation encoding during training.
+                # Support edges are only used at final test time, not during training.
                 metrics = self.evaluator.evaluate(self.model, G_train, split_val)
                 is_best = self.best_mse is None or metrics["mse"] < self.best_mse
 
@@ -223,6 +225,7 @@ def build_attribute_model(config: AttributeModelConfig, device: torch.device) ->
             heads=config.heads,
             dropout=config.dropout,
             backbone=bb,
+            decoder="mlp",
         )
     elif mt in ("ncn", "ncnc"):
         from ..models.ncn_link_predictor import NCNLinkPredictor

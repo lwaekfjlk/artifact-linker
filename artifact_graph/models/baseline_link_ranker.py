@@ -23,6 +23,7 @@ class BaselineLinkRanker:
         "preferential_attachment",
         "resource_allocation",
         "katz",
+        "matrix_factorization",
     ]
 
     def __init__(self, mode: str = "downloads", seed: int = 42, **kwargs):
@@ -109,6 +110,7 @@ class BaselineLinkRanker:
             "preferential_attachment": lambda m: self._pref_attach(m, dataset_id, G),
             "resource_allocation": lambda m: self._resource_alloc(m, dataset_id, G),
             "katz": lambda m: self._katz(m, dataset_id, G),
+            "matrix_factorization": lambda m: self._mf(m, dataset_id, G),
         }[self.mode]
 
         return [(m, score_fn(m)) for m in models]
@@ -226,3 +228,32 @@ class BaselineLinkRanker:
         if i is None or j is None:
             return 0.0
         return float(self._katz_matrix[i, j])
+
+    def _precompute_mf(self, G: nx.Graph):
+        """Precompute Matrix Factorization via truncated SVD (one-time cost)."""
+        from scipy.sparse.linalg import svds
+
+        nodes = sorted(G.nodes())
+        self._mf_node_to_idx = {n: i for i, n in enumerate(nodes)}
+        n = len(nodes)
+
+        A = nx.to_scipy_sparse_array(G, nodelist=nodes, format="csr", dtype=np.float64)
+        A.setdiag(0)
+        A.eliminate_zeros()
+
+        k = min(64, min(A.shape) - 1)
+        U, S, Vt = svds(A.astype(np.float64), k=k)
+        self._mf_U_S = U * S[np.newaxis, :]  # (n, k)
+        self._mf_Vt = Vt  # (k, n)
+        print(f"Precomputed MF (ranker): {n} nodes, rank={k}")
+
+    def _mf(self, model_id: int, dataset_id: int, G: nx.Graph) -> float:
+        """Look up precomputed MF score for a node pair."""
+        if not hasattr(self, "_mf_U_S") or self._mf_U_S is None:
+            self._precompute_mf(G)
+
+        i = self._mf_node_to_idx.get(model_id)
+        j = self._mf_node_to_idx.get(dataset_id)
+        if i is None or j is None:
+            return 0.0
+        return float(self._mf_U_S[i] @ self._mf_Vt[:, j])
