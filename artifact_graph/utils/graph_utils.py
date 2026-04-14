@@ -72,10 +72,14 @@ def normalize_model_dataset_edge(
 def load_split_metric_map(
     split_dir: str | Path,
     split_name: str = "test_split",
+    metric_file: str = "edge_metadata_normalized.json",
 ) -> Dict[Edge, Dict[str, float]]:
     """Load split edge metric map from edge_metadata_normalized.json."""
     split_path = Path(split_dir) / split_name
-    meta_path = split_path / "edge_metadata_normalized.json"
+    meta_path = split_path / metric_file
+    if not meta_path.exists():
+        # Fallback to default
+        meta_path = split_path / "edge_metadata_normalized.json"
     if not meta_path.exists():
         return {}
 
@@ -190,7 +194,7 @@ def load_link_graph_from_split(
     for node_id, meta in node_metadata.items():
         G.add_node(node_id, **meta)
 
-    # Only add observed train edges — NOT val/test edges
+    # Add observed train edges — NOT val/test edges
     train_pos_path = split_path / "train_split" / "pos_edges.npz"
     if train_pos_path.exists():
         pos = np.load(train_pos_path)["edges"]
@@ -198,9 +202,21 @@ def load_link_graph_from_split(
             u, v = int(pos[0, i]), int(pos[1, i])
             G.add_edge(u, v)
 
+    # For inductive splits, also add support edges so that inductive nodes
+    # have neighbourhood context (used by LLM 1-hop and graph-based baselines).
+    support_path = split_path / "test_split" / "support_edges.npz"
+    n_support = 0
+    if support_path.exists():
+        sup = np.load(support_path)["edges"]
+        for i in range(sup.shape[1]):
+            u, v = int(sup[0, i]), int(sup[1, i])
+            G.add_edge(u, v)
+        n_support = sup.shape[1]
+
     print(
-        "Loaded observed graph (train only): "
+        f"Loaded observed graph: "
         f"{G.number_of_nodes()} nodes, {G.number_of_edges()} edges"
+        + (f" (incl. {n_support} support edges)" if n_support else " (no support edges)")
     )
     return G, node_metadata
 
@@ -218,7 +234,7 @@ def load_attribute_graph_from_split(
     for node_id, meta in node_metadata.items():
         G.add_node(node_id, **meta)
 
-    # Only add observed train edges and metrics — NOT val/test edges
+    # Add observed train edges and metrics — NOT val/test edges
     edge_metadata: Dict[Edge, Dict[str, Dict[str, float]]] = {}
     train_subdir = split_path / "train_split"
     train_pos_path = train_subdir / "pos_edges.npz"
@@ -233,7 +249,34 @@ def load_attribute_graph_from_split(
             G.add_edge(u, v, **metrics)
             edge_metadata[(u, v)] = {"metrics": metrics}
 
-    print(f"Loaded observed attribute graph (train only): "
+    # For inductive splits, also add support edges (with their metrics) so that
+    # inductive nodes have neighbourhood context for LLM 1-hop and baselines.
+    support_path = split_path / "test_split" / "support_edges.npz"
+    n_support = 0
+    if support_path.exists():
+        # Load support edge metrics from dedicated file (separate from test pos metadata)
+        support_metrics: Dict[Edge, Dict[str, float]] = {}
+        support_meta_path = split_path / "test_split" / "support_edge_metadata.json"
+        if support_meta_path.exists():
+            raw_meta = json.loads(support_meta_path.read_text(encoding="utf-8"))
+            for key_str, value in raw_meta.items():
+                parts = key_str.split(",")
+                if len(parts) != 2:
+                    continue
+                u, v = int(parts[0].strip()), int(parts[1].strip())
+                metrics = value.get("metrics", {}) if isinstance(value, dict) else {}
+                support_metrics[(u, v)] = metrics
+
+        sup = np.load(support_path)["edges"]
+        for i in range(sup.shape[1]):
+            u, v = int(sup[0, i]), int(sup[1, i])
+            metrics = support_metrics.get((u, v), support_metrics.get((v, u), {}))
+            G.add_edge(u, v, **metrics)
+            edge_metadata[(u, v)] = {"metrics": metrics}
+        n_support = sup.shape[1]
+
+    print(f"Loaded observed attribute graph: "
           f"{G.number_of_nodes()} nodes, {G.number_of_edges()} edges, "
-          f"{len(edge_metadata)} edge metadata entries")
+          f"{len(edge_metadata)} edge metadata entries"
+          + (f" (incl. {n_support} support edges)" if n_support else " (no support edges)"))
     return G, node_metadata, edge_metadata

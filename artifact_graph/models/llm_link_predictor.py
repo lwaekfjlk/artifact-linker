@@ -152,10 +152,10 @@ class LLMLinkPredictor:
 
     def _collect_neighbors(
         self, G: nx.Graph, meta: dict, model_id: int, dataset_id: int,
-    ) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
-        """Return (model_neighbors, dataset_neighbors) as [(name, info), ...]."""
+    ) -> Dict[str, List[Tuple[str, str]]]:
+        """Return dict of neighbor lists by type: {type: [(name, info), ...]}."""
         if self.hop_number <= 0 or not G:
-            return [], []
+            return {}
 
         UG = G.to_undirected()
         nearby = set()
@@ -165,15 +165,13 @@ class LLMLinkPredictor:
             )
         nearby -= {model_id, dataset_id}
 
-        models, datasets = [], []
+        by_type: Dict[str, List[Tuple[str, str]]] = {}
         for nid in nearby:
             ntype = meta.get(nid, {}).get("type")
-            entry = (self._node_name(meta, nid), self._node_info(meta, nid) or "")
-            if ntype == "model":
-                models.append(entry)
-            elif ntype == "dataset":
-                datasets.append(entry)
-        return models, datasets
+            if ntype:
+                entry = (self._node_name(meta, nid), self._node_info(meta, nid) or "")
+                by_type.setdefault(ntype, []).append(entry)
+        return by_type
 
     def _build_prompt(
         self, model_id: int, dataset_id: int, G: nx.Graph, meta: dict,
@@ -192,24 +190,37 @@ class LLMLinkPredictor:
             if d_info:
                 parts.append(f"More information about this dataset: {d_info}")
 
-        model_nbrs, dataset_nbrs = self._collect_neighbors(G, meta, model_id, dataset_id)
-        if model_nbrs:
-            lines = "\n".join(f"- {n}: {i}" for n, i in model_nbrs)
+        nbrs = self._collect_neighbors(G, meta, model_id, dataset_id)
+        if nbrs.get("model"):
+            lines = "\n".join(f"- {n}: {i}" for n, i in nbrs["model"])
             parts.append(
                 "There are other models that are evaluated on the dataset "
                 "to judge whether the model and dataset are connected:\n" + lines
             )
-        if dataset_nbrs:
-            lines = "\n".join(f"- {n}: {i}" for n, i in dataset_nbrs)
+        if nbrs.get("dataset"):
+            lines = "\n".join(f"- {n}: {i}" for n, i in nbrs["dataset"])
             parts.append(
                 "There are other datasets that are evaluated on the model "
                 "to judge whether the model and dataset are connected:\n" + lines
             )
+        if nbrs.get("paper"):
+            lines = "\n".join(f"- {n}: {i}" for n, i in nbrs["paper"])
+            parts.append(
+                "Related papers that may provide context about the model or dataset:\n" + lines
+            )
+        if nbrs.get("codebase"):
+            lines = "\n".join(f"- {n}: {i}" for n, i in nbrs["codebase"])
+            parts.append(
+                "Related code repositories associated with the model or dataset:\n" + lines
+            )
 
         parts.append(
-            "Please predict whether this model should be evaluated on this dataset. "
-            "Provide your answer as a JSON object with two keys: "
-            "'prediction' (a boolean, true or false) and "
+            "Please predict how likely this model is to be evaluated on this dataset. "
+            "Provide your answer as a JSON object with three keys: "
+            "'score' (a float between 0.0 and 1.0 representing the probability that "
+            "this model-dataset pair is connected, where 0.0 means very unlikely and "
+            "1.0 means almost certain), "
+            "'prediction' (a boolean, true if score >= 0.5, false otherwise), and "
             "'reason' (a brief explanation of your reasoning)."
         )
         return "\n\n".join(parts)
@@ -226,8 +237,27 @@ class LLMLinkPredictor:
                   f"Output: {answer}")
             return None
 
+        # Extract probability score (preferred) or fall back to boolean prediction
+        score = result.get("score")
         prediction = result.get("prediction")
-        if not isinstance(prediction, bool):
-            return None
 
-        return {"prediction": prediction, "reason": result.get("reason", "")}
+        if score is not None:
+            try:
+                score = float(score)
+                score = max(0.0, min(1.0, score))  # Clamp to [0, 1]
+                prediction = score >= 0.5
+            except (ValueError, TypeError):
+                score = None
+
+        if score is None:
+            # Fallback: if LLM only returned boolean, convert to 0/1 score
+            if isinstance(prediction, bool):
+                score = 1.0 if prediction else 0.0
+            else:
+                return None
+
+        return {
+            "prediction": prediction,
+            "score": score,
+            "reason": result.get("reason", ""),
+        }

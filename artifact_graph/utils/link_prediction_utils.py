@@ -212,12 +212,31 @@ def print_degree_metrics(predictions: List[Dict], G, method_name: str = "Baselin
 # =============================================================================
 
 def save_link_predictions(predictions: List[Dict], output_path: str | Path) -> Path:
-    """Save link predictions to JSON."""
+    """Save link predictions to JSON.
+
+    For large prediction sets (>100k entries), saves only computed metrics
+    instead of all individual predictions to avoid multi-GB files.
+    """
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with output_path.open("w") as f:
-        json.dump(convert_numpy_types(predictions), f, indent=2)
+    converted = convert_numpy_types(predictions)
+
+    if len(converted) > 100_000:
+        # Save compact metrics-only summary for large files
+        y_true, y_pred, y_score = collect_link_predictions(predictions)
+        metrics = compute_link_prediction_metrics(y_true, y_pred, y_score)
+        summary = {
+            "test_metrics": metrics,
+            "num_predictions": len(converted),
+            "num_positive": sum(1 for p in converted if p.get("true_label") == 1),
+            "num_negative": sum(1 for p in converted if p.get("true_label") == 0),
+        }
+        with output_path.open("w") as f:
+            json.dump(summary, f, indent=2)
+    else:
+        with output_path.open("w") as f:
+            json.dump(converted, f, indent=2)
 
     print(f"💾 Saved: {output_path}")
     return output_path

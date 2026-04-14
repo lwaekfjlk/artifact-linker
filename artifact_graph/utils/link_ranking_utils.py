@@ -144,13 +144,36 @@ def print_link_ranking_metrics(results: List[Dict], method_name: str = "Link Ran
 # Save
 # =============================================================================
 
-def save_link_rankings(results: List[Dict], output_path: str | Path) -> Path:
-    """Save link rankings to JSON."""
+def save_link_rankings(results, output_path: str | Path) -> Path:
+    """Save link rankings to JSON.
+
+    For large result sets, saves only summary metrics to avoid multi-hundred-MB files.
+    Accepts either a list of ranking dicts or a dict with a 'results' key.
+    """
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with output_path.open("w") as f:
-        json.dump(convert_numpy_types(results), f, indent=2)
+    # Extract the ranking list for metric computation
+    if isinstance(results, dict) and "results" in results:
+        ranking_list = results["results"]
+    elif isinstance(results, list):
+        ranking_list = results
+    else:
+        ranking_list = []
+
+    if len(ranking_list) > 100:
+        metrics = compute_link_ranking_metrics(ranking_list)
+        valid_count = len(collect_link_rankings(ranking_list))
+        summary = {
+            "test_metrics": metrics,
+            "num_queries": len(ranking_list),
+            "num_valid": valid_count,
+        }
+        with output_path.open("w") as f:
+            json.dump(summary, f, indent=2)
+    else:
+        with output_path.open("w") as f:
+            json.dump(convert_numpy_types(results), f, indent=2)
 
     print(f"💾 Saved: {output_path}")
     return output_path

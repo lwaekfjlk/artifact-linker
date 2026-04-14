@@ -34,6 +34,7 @@ class AttributeConfig:
     seed: int = 42
     workers: int = 4
     metric_name: Optional[str] = None
+    metric_file: str = "edge_metadata_normalized.json"  # use "edge_metadata_normalized_attr.json" for filtered metrics
     # Method-specific
     method: MethodType = "baseline"
     # LLM options
@@ -52,6 +53,10 @@ class AttributeConfig:
     dropout: float = 0.2
     embedding_mode: EmbeddingMode = "random"  # "random" for ablation, "embedding" for real
     gnn_model: str = "gatv2"  # model architecture: "gatv2" | "gcn" | "ncn" | "ncnc" | "neognn" | "buddy"
+    neg_ratio: int = 0  # negative:positive ratio for attribute training (0 = disabled)
+    neg_target: float = 0.1  # margin threshold for unobserved pairs
+    link_model_path: str = ""  # path to link prediction model for two-stage ranking
+    rank_all_models: bool = False  # rank ALL models per dataset (not just observed)
 
 
 def _get_output_path(config: AttributeConfig, task: str) -> Path:
@@ -79,9 +84,16 @@ def _build_attr_ranking_tasks(
     dataset_metrics: Dict[int, str],
     metric_name: Optional[str],
 ) -> List[tuple[int, List, str]]:
-    """Build one ranking task per dataset shared by all rankers."""
+    """Build one ranking task per dataset shared by all rankers.
+
+    Datasets are sorted by ID for deterministic ordering across runs.
+    Datasets with fewer than 2 models are skipped (cannot rank).
+    """
     tasks: List[tuple[int, List, str]] = []
-    for did, models in ranking_data.items():
+    for did in sorted(ranking_data.keys()):
+        models = ranking_data[did]
+        if len(models) < 2:
+            continue
         metric = dataset_metrics.get(did, metric_name or "accuracy")
         tasks.append((did, models, metric))
     return tasks
@@ -92,7 +104,7 @@ def _load_attribute_prediction_inputs(
 ) -> tuple[Any, Dict, Dict, List, List[float], List[str]]:
     """Load attribute prediction inputs from split data."""
     G, node_meta, edge_meta, edges, true_metrics, metric_names = load_attribute_prediction_data(
-        config.split_dir, config.metric_name
+        config.split_dir, config.metric_name, metric_file=config.metric_file
     )
     return G, node_meta, edge_meta, edges, true_metrics, metric_names
 
@@ -142,7 +154,7 @@ def _load_attribute_ranking_inputs(
     config: AttributeConfig,
 ) -> tuple[Any, Dict, Dict, Dict, Dict]:
     """Load attribute ranking inputs from split data."""
-    return load_attribute_ranking_data(config.split_dir, config.metric_name)
+    return load_attribute_ranking_data(config.split_dir, config.metric_name, metric_file=config.metric_file)
 
 
 def _run_attribute_ranking_with_ranker(
@@ -155,7 +167,8 @@ def _run_attribute_ranking_with_ranker(
 ) -> Dict[str, Any]:
     """Shared execution path for LLM/Baseline attribute ranking."""
     G, node_meta, edge_meta, ranking_data, dataset_metrics = _load_attribute_ranking_inputs(config)
-    print(f"Ranking {len(ranking_data)} datasets [{method_name}]")
+    skipped = sum(1 for models in ranking_data.values() if len(models) < 2)
+    print(f"Ranking {len(ranking_data)} datasets [{method_name}] ({skipped} single-model datasets skipped)")
 
     tasks = _build_attr_ranking_tasks(
         ranking_data,

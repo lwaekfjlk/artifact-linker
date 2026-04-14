@@ -27,10 +27,10 @@ def run(config: AttributeConfig, output: Path) -> Dict[str, Any]:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     forced_x = load_node_embeddings(config.split_dir, config.embedding_mode)
-    G_tr, S_tr = load_attribute_split(f"{config.split_dir}/train_split", forced_x, config.metric_name)
+    G_tr, S_tr = load_attribute_split(f"{config.split_dir}/train_split", forced_x, config.metric_name, metric_file=config.metric_file)
     # Use test_split for validation (val merged into train)
-    G_va, S_va = load_attribute_split(f"{config.split_dir}/test_split", forced_x, config.metric_name)
-    G_te, S_te = load_attribute_split(f"{config.split_dir}/test_split", forced_x, config.metric_name)
+    G_va, S_va = load_attribute_split(f"{config.split_dir}/test_split", forced_x, config.metric_name, metric_file=config.metric_file)
+    G_te, S_te = load_attribute_split(f"{config.split_dir}/test_split", forced_x, config.metric_name, metric_file=config.metric_file)
 
     for G in (G_tr, G_va, G_te):
         G.x, G.edge_index = G.x.to(device), G.edge_index.to(device)
@@ -41,7 +41,10 @@ def run(config: AttributeConfig, output: Path) -> Dict[str, Any]:
         G_tr.x.size(1), config.hidden, config.num_layers, config.heads,
         config.dropout, config.gnn_model,
     )
-    train_cfg = AttributeTrainingConfig(config.epochs, config.lr, seed=config.seed)
+    train_cfg = AttributeTrainingConfig(
+        config.epochs, config.lr, seed=config.seed,
+        neg_ratio=config.neg_ratio, neg_target=config.neg_target,
+    )
 
     model = build_attribute_model(model_cfg, device)
     print(f"Model: {config.gnn_model} | "

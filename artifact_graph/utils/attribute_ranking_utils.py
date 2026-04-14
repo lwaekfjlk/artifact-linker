@@ -31,6 +31,7 @@ from .graph_utils import (
 def load_attribute_ranking_data(
     split_dir: str | Path,
     metric_name: str | None = None,
+    metric_file: str = "edge_metadata_normalized.json",
 ) -> Tuple[Any, Dict, Dict, Dict, Dict]:
     """
     Load graph and prepare attribute ranking data.
@@ -42,7 +43,7 @@ def load_attribute_ranking_data(
     G, node_metadata, edge_metadata = load_attribute_graph_from_split(split_path)
 
     test_pos = np.load(split_path / "test_split" / "pos_edges.npz")["edges"]
-    test_metrics_map = load_split_metric_map(split_path, split_name="test_split")
+    test_metrics_map = load_split_metric_map(split_path, split_name="test_split", metric_file=metric_file)
 
     dataset_edges: Dict[int, List[Tuple[int, Dict[str, float]]]] = defaultdict(list)
     for i in range(test_pos.shape[1]):

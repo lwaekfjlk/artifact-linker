@@ -141,8 +141,12 @@ class BaselineLinkRanker:
             if downloads:
                 return float(downloads)
         node_data = node_metadata.get(model_id, {})
-        downloads = node_data.get("downloads", 0) or node_data.get("info", {}).get("downloads", 0)
-        return float(downloads)
+        downloads = node_data.get("downloads", 0)
+        if not downloads:
+            info = node_data.get("info", {})
+            if isinstance(info, dict):
+                downloads = info.get("downloads", 0)
+        return float(downloads or 0)
 
     def _common_neighbors(self, model_id: int, dataset_id: int, G: nx.Graph) -> float:
         """Count common neighbors between model and dataset."""

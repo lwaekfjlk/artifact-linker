@@ -29,6 +29,7 @@ Edge = Tuple[int, int]
 def load_attribute_prediction_data(
     split_dir: str | Path,
     metric_name: str | None = None,
+    metric_file: str = "edge_metadata_normalized.json",
 ) -> Tuple[Any, Dict, Dict, List, List[float], List[str]]:
     """
     Load graph and prepare attribute prediction data.
@@ -40,7 +41,7 @@ def load_attribute_prediction_data(
     G, node_metadata, edge_metadata = load_attribute_graph_from_split(split_path)
 
     test_pos = Path(split_path) / "test_split" / "pos_edges.npz"
-    test_metrics = load_split_metric_map(split_path, split_name="test_split")
+    test_metrics = load_split_metric_map(split_path, split_name="test_split", metric_file=metric_file)
 
     pos = np.load(test_pos)["edges"]
     edges: List[Edge] = []

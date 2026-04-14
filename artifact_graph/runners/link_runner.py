@@ -22,7 +22,7 @@ from ..utils.link_ranking_utils import (
     save_link_rankings,
 )
 
-MethodType = Literal["gnn", "llm", "baseline"]
+MethodType = Literal["gnn", "llm", "baseline", "reranker"]
 EmbeddingMode = Literal["random", "embedding"]
 
 
@@ -44,6 +44,8 @@ class LinkConfig:
     use_rag: bool = False
     rag_top_k: int = 100
     rag_strategy: str = "embedding"  # compatibility arg; retriever uses embedding only
+    # Reranker options
+    reranker_model: str = "jina/jinaai/jina-reranker-v2-base-multilingual"
     # Baseline options
     baseline_mode: str = "downloads"
     # GNN options
@@ -77,6 +79,9 @@ def _get_output_path(config: LinkConfig, task: str) -> Path:
     elif config.method == "llm":
         safe_name = config.llm_model.replace("/", "_")
         return Path(config.output_dir) / f"{split_prefix}_llm_link_{task}_{config.hops}hop_{safe_name}.json"
+    elif config.method == "reranker":
+        safe_name = config.reranker_model.replace("/", "_")
+        return Path(config.output_dir) / f"{split_prefix}_reranker_link_{task}_{config.hops}hop_{safe_name}.json"
     else:
         return Path(config.output_dir) / f"{split_prefix}_baseline_link_{task}_{config.baseline_mode}.json"
 
@@ -84,8 +89,11 @@ def _get_output_path(config: LinkConfig, task: str) -> Path:
 def _build_link_ranking_tasks(
     ranking_data: Dict[int, tuple[List[int], List[int]]]
 ) -> List[tuple[int, List[int], List[int]]]:
-    """Build ranking tasks shared by link ranking runners."""
-    return [(did, pos, neg) for did, (pos, neg) in ranking_data.items()]
+    """Build ranking tasks shared by link ranking runners.
+
+    Datasets are sorted by ID for deterministic ordering across runs.
+    """
+    return [(did, pos, neg) for did, (pos, neg) in sorted(ranking_data.items())]
 
 
 def _load_link_prediction_inputs(config: LinkConfig) -> tuple[Any, Dict, List[tuple[int, int]], List[int]]:
@@ -233,6 +241,8 @@ def run_link_prediction(config: LinkConfig) -> Dict[str, Any]:
         return _run_gnn_link_prediction(config, output)
     elif config.method == "llm":
         return _run_llm_link_prediction(config, output)
+    elif config.method == "reranker":
+        return _run_reranker_link_prediction(config, output)
     else:
         return _run_baseline_link_prediction(config, output)
 
@@ -244,6 +254,11 @@ def _run_gnn_link_prediction(config: LinkConfig, output: Path) -> Dict[str, Any]
 
 def _run_llm_link_prediction(config: LinkConfig, output: Path) -> Dict[str, Any]:
     from .link_llm_prediction_runner import run as run_impl
+    return run_impl(config, output)
+
+
+def _run_reranker_link_prediction(config: LinkConfig, output: Path) -> Dict[str, Any]:
+    from .link_reranker_prediction_runner import run as run_impl
     return run_impl(config, output)
 
 
@@ -269,6 +284,8 @@ def run_link_ranking(config: LinkConfig) -> Dict[str, Any]:
         return _run_gnn_link_ranking(config, output)
     elif config.method == "llm":
         return _run_llm_link_ranking(config, output)
+    elif config.method == "reranker":
+        return _run_reranker_link_ranking(config, output)
     else:
         return _run_baseline_link_ranking(config, output)
 
@@ -280,6 +297,11 @@ def _run_gnn_link_ranking(config: LinkConfig, output: Path) -> Dict[str, Any]:
 
 def _run_llm_link_ranking(config: LinkConfig, output: Path) -> Dict[str, Any]:
     from .link_llm_ranking_runner import run as run_impl
+    return run_impl(config, output)
+
+
+def _run_reranker_link_ranking(config: LinkConfig, output: Path) -> Dict[str, Any]:
+    from .link_reranker_ranking_runner import run as run_impl
     return run_impl(config, output)
 
 

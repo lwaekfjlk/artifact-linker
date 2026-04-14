@@ -10,14 +10,14 @@ from .gnn_encoder import GNNEncoder
 
 
 class EdgePredictor(nn.Module):
-    def __init__(self, dim, mode="bilinear", mlp_hidden=128, temperature=1.0, dropout=0.2):
+    def __init__(self, dim, mode="bilinear", mlp_hidden=128, temperature=1.0, dropout=0.2, extra_dim=0):
         super().__init__()
         self.mode, self.temperature = mode, temperature
         if mode == "bilinear":
             self.bilinear = nn.Bilinear(dim, dim, 1, bias=True)
         elif mode == "mlp":
             self.mlp = nn.Sequential(
-                nn.Linear(dim * 2, mlp_hidden),
+                nn.Linear(dim * 2 + extra_dim, mlp_hidden),
                 nn.BatchNorm1d(mlp_hidden),
                 nn.PReLU(),
                 nn.Dropout(dropout),
@@ -26,7 +26,7 @@ class EdgePredictor(nn.Module):
         elif mode == "linear-cat":
             self.lin = nn.Linear(dim * 2, 1)
 
-    def forward(self, z, edge_index):
+    def forward(self, z, edge_index, extra_features=None):
         src, dst = z[edge_index[0]], z[edge_index[1]]
         if self.mode == "dot":
             return (src * dst).sum(-1) / self.temperature
@@ -35,7 +35,10 @@ class EdgePredictor(nn.Module):
         if self.mode == "bilinear":
             return self.bilinear(src, dst).squeeze(-1)
         if self.mode == "mlp":
-            return self.mlp(torch.cat([src, dst], dim=-1)).squeeze(-1)
+            cat = torch.cat([src, dst], dim=-1)
+            if extra_features is not None:
+                cat = torch.cat([cat, extra_features], dim=-1)
+            return self.mlp(cat).squeeze(-1)
         if self.mode == "linear-cat":
             return self.lin(torch.cat([src, dst], dim=-1)).squeeze(-1)
         raise ValueError(self.mode)

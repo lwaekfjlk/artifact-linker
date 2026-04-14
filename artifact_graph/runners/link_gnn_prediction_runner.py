@@ -60,8 +60,11 @@ def run(config: LinkConfig, output: Path) -> Dict[str, Any]:
     evaluator.print_metrics(test_metrics)
 
     output.parent.mkdir(parents=True, exist_ok=True)
+    result_data = {"test_metrics": test_metrics}
+    if len(test_preds) <= 100_000:
+        result_data["test_predictions"] = test_preds
     with open(output, "w") as f:
-        json.dump(convert_numpy_types({"test_metrics": test_metrics, "test_predictions": test_preds}), f, indent=2)
+        json.dump(convert_numpy_types(result_data), f, indent=2)
 
     from .runner_utils import detect_split_type
     split_prefix = detect_split_type(config.split_dir)
